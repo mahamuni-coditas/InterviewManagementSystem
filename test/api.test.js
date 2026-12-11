@@ -1,0 +1,777 @@
+'use strict';
+// API acceptance tests mapped to AC1-AC10 (spec §7), using a FakeClock so
+// timer/overrun behaviour is deterministic.
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const { createServer } = require('../src/server');
+const { FakeClock } = require('../src/clock');
+
+const T0 = Date.parse('2026-06-15T04:30:00.000Z'); // 10:00 IST, 15 Jun 2026
+const clock = new FakeClock(T0);
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ims-test-'));
+let server, base, hrCookie, secCookie, intCookie, secUser, hrUser;
+
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(120, 7)]);
+const JPG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(120, 9)]);
+
+before(async () => {
+  server = createServer({ dataDir, clock, tz: 'Asia/Kolkata' }); // default 30-min slot/threshold (unset)
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${server.address().port}`;
+  hrCookie = await login('hr1', 'hr1234');
+  secCookie = await login('sec1', 'sec1234');
+  intCookie = await login('int1', 'int1234');
+  const me = await req('GET', '/api/auth/me', { cookie: hrCookie });
+  hrUser = me.body.user;
+  const meSec = await req('GET', '/api/auth/me', { cookie: secCookie });
+  secUser = meSec.body.user;
+});
+after(async () => {
+  if (server) { server.closeAllConnections && server.closeAllConnections(); await new Promise(r => server.close(r)); }
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+async function login(u, p) {
+  const r = await req('POST', '/api/auth/login', { json: { username: u, password: p } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  return r.headers.getSetCookie()[0].split(';')[0];
+}
+async function req(method, p, opts = {}) {
+  const headers = {};
+  if (opts.cookie) headers.cookie = opts.cookie;
+  let body;
+  if (opts.json !== undefined) { headers['content-type'] = 'application/json'; body = JSON.stringify(opts.json); }
+  else if (opts.form) body = opts.form;
+  const res = await fetch(base + p, { method, headers, body, redirect: 'manual' });
+  const text = await res.text();
+  let parsed; try { parsed = JSON.parse(text); } catch { parsed = text; }
+  return { status: res.status, body: parsed, headers: res.headers };
+}
+function verifyForm(over = {}) {
+  const fd = new FormData();
+  fd.append('photo', new Blob([over.photo || PNG], { type: 'image/png' }), over.photoName || 'photo.png');
+  fd.append('idDoc', new Blob([over.idDoc || JPG], { type: 'image/jpeg' }), over.idName || 'id.jpg');
+  if (!over.omitType) fd.append('idType', over.idType || 'Passport');
+  if (!over.omitLast4) fd.append('idLast4', over.idLast4 || '4821');
+  if (!over.omitPhotoMatch) fd.append('photoMatches', 'true');
+  if (!over.omitNameMatch) fd.append('nameMatches', 'true');
+  return fd;
+}
+async function listToday(cookie) {
+  const r = await req('GET', '/api/interviews?date=today', { cookie: cookie || hrCookie });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.ok(r.body.server_now, 'server_now present (R25)');
+  return r.body;
+}
+function byCandidate(list, cid) { return list.find(i => i.candidate_id === cid); }
+
+test('AC1: dashboard HTML has exactly the five headers in order', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+  const thead = html.match(/<thead><tr>(.*?)<\/tr><\/thead>/s)[1];
+  const headers = [...thead.matchAll(/<th>([^<]+)<\/th>/g)].map(m => m[1]);
+  assert.deepEqual(headers, ['ID', 'Candidate Name', 'Interviewer Name', 'Status', 'Comments']);
+});
+
+test('R1/R2: unauthenticated 401, bad login 401, health ok', async () => {
+  assert.equal((await req('GET', '/api/interviews?date=today')).status, 401);
+  assert.equal((await req('POST', '/api/auth/login', { json: { username: 'hr1', password: 'wrong' } })).status, 401);
+  assert.equal((await req('GET', '/api/health')).status, 200);
+  assert.equal((await req('GET', '/api/interviews?date=today', { cookie: intCookie })).status, 200);
+});
+
+test('R16 seed demo: six rows with expected statuses/durations on first load', async () => {
+  const list = await listToday();
+  const get = cid => byCandidate(list.interviews, cid);
+  assert.equal(get('CAN-1001').status, 'Interview Pending');
+  assert.equal(get('CAN-1002').status, 'Appeared for Interview');
+  assert.equal(get('CAN-1002').waiting_too_long, false); // appeared 12 min ago, threshold 20
+  const m = get('CAN-1003');
+  assert.equal(m.status, 'Ongoing');
+  assert.equal(m.elapsed_seconds, 2100); // started 35 min before T0
+  assert.equal(m.is_overrun, true);
+  const v = get('CAN-1004');
+  assert.equal(v.status, 'Ongoing');
+  assert.equal(v.elapsed_seconds, 300); // started 5 min before T0
+  assert.equal(v.is_overrun, false);
+  const s = get('CAN-1005');
+  assert.equal(s.status, 'Rejected');
+  assert.equal(s.outcome, 'Rejected');
+  assert.equal(s.elapsed_seconds, 3000); // 95 -> 45 min ago = 50 min duration (frozen, R25c)
+  assert.equal(s.latest_comment, 'Weak on system design');
+  const im = get('CAN-1006');
+  assert.equal(im.status, 'Move to Next Round');
+  assert.equal(im.outcome, 'Move to Next Round');
+  assert.equal(im.elapsed_seconds, 3000);
+});
+
+test('AC8/R4: only today (IST) listed; yesterday/tomorrow excluded', async () => {
+  const y = await req('POST', '/api/interviews', { cookie: hrCookie, json: { candidate_id: 'CAN-Y1', candidate_name: 'Yesterday Person', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-14T04:30:00.000Z', round: 1 } });
+  assert.equal(y.status, 201, JSON.stringify(y.body));
+  const tm = await req('POST', '/api/interviews', { cookie: hrCookie, json: { candidate_id: 'CAN-T1', candidate_name: 'Tomorrow Person', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-16T04:30:00.000Z', round: 1 } });
+  assert.equal(tm.status, 201);
+  const dup = await req('POST', '/api/interviews', { cookie: hrCookie, json: { candidate_id: 'CAN-Y1', candidate_name: 'Dup', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-14T05:30:00.000Z', round: 1 } });
+  assert.equal(dup.status, 400);
+  const list = await listToday();
+  const ids = list.interviews.map(i => i.candidate_id);
+  assert.ok(!ids.includes('CAN-Y1') && !ids.includes('CAN-T1'), 'adjacent days excluded');
+  assert.ok(ids.includes('CAN-1001'));
+  const starts = list.interviews.map(i => Date.parse(i.scheduled_start));
+  assert.deepEqual(starts, [...starts].sort((a, b) => a - b), 'sorted by scheduled_start asc (R9)');
+  // Security cannot create (R2)
+  assert.equal((await req('POST', '/api/interviews', { cookie: secCookie, json: { candidate_id: 'CAN-X', candidate_name: 'X', interviewer_name: 'Y', scheduled_start: '2026-06-15T05:00:00.000Z' } })).status, 403);
+});
+
+test('30-min slot: DTO fields, create defaults to 30, non-30 slot -> 400, PATCH recomputes end', async () => {
+  const list = await listToday();
+  assert.equal(list.slotMinutes, 30);
+  assert.equal(list.alertThresholdMinutes, 30);
+  const seeded = byCandidate(list.interviews, 'CAN-1001');
+  assert.equal(seeded.slot_minutes, 30);
+  assert.equal(Date.parse(seeded.scheduled_end) - Date.parse(seeded.scheduled_start), 30 * 60000);
+  assert.equal(seeded.alert_threshold_minutes, 30);
+
+  const bad = await req('POST', '/api/interviews', { cookie: hrCookie, json: { candidate_id: 'CAN-SLOT1', candidate_name: 'Slot Test', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T10:00:00.000Z', round: 1, slot_minutes: 45 } });
+  assert.equal(bad.status, 400);
+  assert.deepEqual(bad.body, { error: 'interview slot must be 30 minutes' });
+
+  const ok = await req('POST', '/api/interviews', { cookie: hrCookie, json: { candidate_id: 'CAN-SLOT1', candidate_name: 'Slot Test', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T10:00:00.000Z', round: 1 } });
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  assert.equal(ok.body.slot_minutes, 30);
+  assert.equal(Date.parse(ok.body.scheduled_end) - Date.parse(ok.body.scheduled_start), 30 * 60000);
+  assert.equal(ok.body.alert_threshold_minutes, 30);
+
+  const badPatch = await req('PATCH', `/api/interviews/${ok.body.id}`, { cookie: hrCookie, json: { slot_minutes: 45 } });
+  assert.equal(badPatch.status, 400);
+  const patched = await req('PATCH', `/api/interviews/${ok.body.id}`, { cookie: hrCookie, json: { scheduled_start: '2026-06-15T11:00:00.000Z' } });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+  assert.equal(patched.body.scheduled_start, '2026-06-15T11:00:00.000Z');
+  assert.equal(patched.body.scheduled_end, '2026-06-15T11:30:00.000Z');
+  assert.equal(patched.body.slot_minutes, 30);
+});
+
+test('30-min slot is config-driven: INTERVIEW_SLOT_MINUTES=45 server slots new rows at 45', async () => {
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'ims-slot45-'));
+  const clock2 = new FakeClock(T0);
+  const srv2 = createServer({ dataDir: dir2, clock: clock2, tz: 'Asia/Kolkata', slotMinutes: 45 });
+  await new Promise(r => srv2.listen(0, '127.0.0.1', r));
+  const base2 = `http://127.0.0.1:${srv2.address().port}`;
+  try {
+    const loginRes = await fetch(`${base2}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'hr1', password: 'hr1234' }) });
+    assert.equal(loginRes.status, 200);
+    const cookie2 = loginRes.headers.getSetCookie()[0].split(';')[0];
+    const cr = await fetch(`${base2}/api/interviews`, { method: 'POST', headers: { 'content-type': 'application/json', cookie: cookie2 }, body: JSON.stringify({ candidate_id: 'CAN-45', candidate_name: 'Forty Five', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T10:00:00.000Z', round: 1 }) });
+    const created2 = await cr.json();
+    assert.equal(cr.status, 201, JSON.stringify(created2));
+    assert.equal(created2.slot_minutes, 45);
+    assert.equal(Date.parse(created2.scheduled_end) - Date.parse(created2.scheduled_start), 45 * 60000);
+    assert.equal(created2.alert_threshold_minutes, 45);
+    const bad2 = await fetch(`${base2}/api/interviews`, { method: 'POST', headers: { 'content-type': 'application/json', cookie: cookie2 }, body: JSON.stringify({ candidate_id: 'CAN-45B', candidate_name: 'Bad Slot', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T10:00:00.000Z', round: 1, slot_minutes: 30 }) });
+    assert.equal(bad2.status, 400);
+    assert.deepEqual(await bad2.json(), { error: 'interview slot must be 45 minutes' });
+  } finally {
+    srv2.closeAllConnections && srv2.closeAllConnections();
+    await new Promise(r => srv2.close(r));
+    fs.rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
+test('Interviewer sees only own interviews; Security payloads carry no comments (AC7)', async () => {
+  const intList = await listToday(intCookie);
+  const ids = intList.interviews.map(i => i.candidate_id);
+  assert.ok(ids.includes('CAN-1003'), 'int1 (R. Kulkarni) sees own seed row');
+  assert.ok(!ids.includes('CAN-1002'), 'int1 does not see S. Iyer row');
+  const secList = await listToday(secCookie);
+  for (const iv of secList.interviews) assert.equal(iv.latest_comment, null);
+  const detailSec = await req('GET', `/api/interviews/${byCandidate(secList.interviews, 'CAN-1005').id}`, { cookie: secCookie });
+  assert.equal(detailSec.status, 200);
+  assert.deepEqual(detailSec.body.comments, []);
+  assert.ok(!JSON.stringify(detailSec.body).includes('Weak on system design'), 'no comment leak to Security');
+});
+
+test('AC7: Security cannot start/complete (403)', async () => {
+  const list = await listToday(hrCookie);
+  const appeared = byCandidate(list.interviews, 'CAN-1002');
+  assert.equal((await req('POST', `/api/interviews/${appeared.id}/start`, { cookie: secCookie, json: {} })).status, 403);
+  assert.equal((await req('POST', `/api/interviews/${appeared.id}/complete`, { cookie: secCookie, json: { outcome: 'Rejected', comment: 'x' } })).status, 403);
+});
+
+test('AC6: illegal transitions return 409 and leave state unchanged', async () => {
+  const list = await listToday(hrCookie);
+  const pending = byCandidate(list.interviews, 'CAN-1001');
+  const r = await req('POST', `/api/interviews/${pending.id}/start`, { cookie: hrCookie, json: {} });
+  assert.equal(r.status, 409);
+  const afterStart = await req('GET', `/api/interviews/${pending.id}`, { cookie: hrCookie });
+  assert.equal(afterStart.body.status, 'Interview Pending');
+  const rejected = byCandidate(list.interviews, 'CAN-1005');
+  const v = await req('POST', `/api/interviews/${rejected.id}/verify`, { cookie: secCookie, form: verifyForm() });
+  assert.equal(v.status, 409);
+});
+
+test('AC2/R19/R20: verification validation, then success sets verified_by + one audit row', async () => {
+  const list = await listToday(hrCookie);
+  const pending = byCandidate(list.interviews, 'CAN-1001');
+  const missing = await req('POST', `/api/interviews/${pending.id}/verify`, { cookie: secCookie, form: verifyForm({ omitPhotoMatch: true }) });
+  assert.equal(missing.status, 400);
+  const still = await req('GET', `/api/interviews/${pending.id}`, { cookie: hrCookie });
+  assert.equal(still.body.status, 'Interview Pending');
+
+  const ok = await req('POST', `/api/interviews/${pending.id}/verify`, { cookie: secCookie, form: verifyForm() });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.status, 'Appeared for Interview');
+  assert.equal(ok.body.verified_by, secUser.id);
+  assert.ok(ok.body.verified_at);
+  const detail = await req('GET', `/api/interviews/${pending.id}`, { cookie: hrCookie });
+  assert.equal(detail.body.audit.filter(a => a.action === 'VERIFIED').length, 1);
+});
+
+test('AC10: oversized/.exe uploads rejected 400; image requires auth HR/Security only', async () => {
+  const created = await req('POST', '/api/interviews', { cookie: hrCookie, json: { candidate_id: 'CAN-2001', candidate_name: 'Upload Test', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T06:00:00.000Z', round: 1 } });
+  const id = created.body.id;
+  const big = Buffer.concat([PNG.subarray(0, 8), Buffer.alloc(8 * 1024 * 1024)]);
+  const r1 = await req('POST', `/api/interviews/${id}/verify`, { cookie: secCookie, form: verifyForm({ photo: big }) });
+  assert.equal(r1.status, 400);
+  const r2 = await req('POST', `/api/interviews/${id}/verify`, { cookie: secCookie, form: verifyForm({ photo: Buffer.from('MZ exe bytes'), photoName: 'evil.exe' }) });
+  assert.equal(r2.status, 400);
+  assert.equal((await req('GET', `/api/interviews/${id}/images/photo`)).status, 401);
+  assert.equal((await req('GET', `/api/interviews/${id}/images/photo`, { cookie: intCookie })).status, 403);
+  // CAN-1001 photo exists after AC2 verify
+  const list = await listToday(hrCookie);
+  const withPhoto = byCandidate(list.interviews, 'CAN-1001');
+  const img = await fetch(`${base}/api/interviews/${withPhoto.id}/images/photo`, { headers: { cookie: secCookie } });
+  assert.equal(img.status, 200);
+  assert.match(img.headers.get('content-type'), /image\//);
+});
+
+test('AC3/R24/R25: start stamps started_at from server clock; elapsed derived from it', async () => {
+  const list = await listToday(hrCookie);
+  const iv = byCandidate(list.interviews, 'CAN-1001');
+  const started = await req('POST', `/api/interviews/${iv.id}/start`, { cookie: hrCookie, json: { version: iv.version } });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  assert.equal(started.body.status, 'Ongoing');
+  assert.equal(Date.parse(started.body.started_at), clock.now());
+  clock.advance(3 * 60000);
+  const list2 = await listToday(hrCookie);
+  const ongoing = byCandidate(list2.interviews, 'CAN-1001');
+  assert.equal(ongoing.elapsed_seconds, 180);
+  assert.equal(ongoing.status, 'Ongoing');
+});
+
+test('R27 comments: append-only, visible to HR, hidden from Security', async () => {
+  const list = await listToday(hrCookie);
+  const iv = byCandidate(list.interviews, 'CAN-1001');
+  const c = await req('POST', `/api/interviews/${iv.id}/comments`, { cookie: hrCookie, json: { text: 'Candidate arrived at gate' } });
+  assert.equal(c.status, 201);
+  const detailHr = await req('GET', `/api/interviews/${iv.id}`, { cookie: hrCookie });
+  assert.ok(detailHr.body.comments.some(x => x.text === 'Candidate arrived at gate'));
+  assert.equal((await req('POST', `/api/interviews/${iv.id}/comments`, { cookie: secCookie, json: { text: 'sneaky' } })).status, 403);
+});
+
+test('AC5/R26: Rejected requires comment (exact error), then succeeds with ended_at', async () => {
+  const list = await listToday(hrCookie);
+  const iv = byCandidate(list.interviews, 'CAN-1001');
+  const bad = await req('POST', `/api/interviews/${iv.id}/complete`, { cookie: hrCookie, json: { outcome: 'Rejected', comment: '' } });
+  assert.equal(bad.status, 400);
+  assert.deepEqual(bad.body, { error: 'comment is required when rejecting' });
+  const ok = await req('POST', `/api/interviews/${iv.id}/complete`, { cookie: hrCookie, json: { outcome: 'Rejected', comment: 'Not a fit for the role' } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.status, 'Rejected');
+  assert.ok(ok.body.ended_at);
+  assert.equal(ok.body.elapsed_seconds, 180, 'final duration frozen (R25a/R25c)');
+});
+
+test('Version conflict: second writer with stale version gets 409', async () => {
+  const created = await req('POST', '/api/interviews', { cookie: hrCookie, json: { candidate_id: 'CAN-2002', candidate_name: 'Race Test', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T07:00:00.000Z', round: 1 } });
+  const id = created.body.id;
+  await req('POST', `/api/interviews/${id}/verify`, { cookie: secCookie, form: verifyForm() });
+  const d = await req('GET', `/api/interviews/${id}`, { cookie: hrCookie });
+  assert.equal((await req('POST', `/api/interviews/${id}/start`, { cookie: hrCookie, json: { version: d.body.version } })).status, 200);
+  assert.equal((await req('POST', `/api/interviews/${id}/complete`, { cookie: hrCookie, json: { outcome: 'Move to Next Round', version: d.body.version } })).status, 409);
+});
+
+test('AC4/R28-R31: overrun claimed once, ack audited, highlight clears on completion', async () => {
+  // CAN-1003 started 35 min before T0 (+3 min advanced) => past its 30-min slot.
+  const list = await listToday(hrCookie);
+  const meera = byCandidate(list.interviews, 'CAN-1003');
+  assert.equal(meera.is_overrun, true);
+  assert.ok(meera.alert_fired_at, 'alert claimed persistently');
+  const again = await listToday(hrCookie);
+  assert.equal(byCandidate(again.interviews, 'CAN-1003').alert_just_fired, false, 'no second claim/toast after reload');
+  const ack = await req('POST', `/api/interviews/${meera.id}/ack-alert`, { cookie: hrCookie, json: {} });
+  assert.equal(ack.status, 200);
+  assert.ok(ack.body.alert_ack_at);
+  const detail = await req('GET', `/api/interviews/${meera.id}`, { cookie: hrCookie });
+  assert.ok(detail.body.audit.some(a => a.action === 'ACK_ALERT'));
+  const done = await req('POST', `/api/interviews/${meera.id}/complete`, { cookie: hrCookie, json: { outcome: 'Move to Next Round', comment: 'Good' } });
+  assert.equal(done.status, 200);
+  assert.equal(done.body.is_overrun, false, 'highlight clears when leaving Ongoing (R31)');
+});
+
+test('R21 flag: Security flags Pending candidate with reason; HR correction audited', async () => {
+  const created = await req('POST', '/api/interviews', { cookie: hrCookie, json: { candidate_id: 'CAN-2003', candidate_name: 'Flag Test', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T08:00:00.000Z', round: 1 } });
+  const id = created.body.id;
+  const flagged = await req('POST', `/api/interviews/${id}/flag`, { cookie: secCookie, json: { reason: 'ID photo mismatch' } });
+  assert.equal(flagged.status, 200);
+  assert.equal(flagged.body.status, 'Interview Pending');
+  assert.equal(flagged.body.flagged, true);
+  assert.equal((await req('POST', `/api/interviews/${id}/flag`, { cookie: secCookie, json: {} })).status, 400);
+  const corrected = await req('POST', `/api/interviews/${id}/correct`, { cookie: hrCookie, json: { status: 'No Show', reason: 'Confirmed by phone' } });
+  assert.equal(corrected.status, 200);
+  assert.equal(corrected.body.status, 'No Show');
+  assert.ok(corrected.body.audit.some(a => a.action === 'CORRECTED' && a.reason === 'Confirmed by phone'));
+  // correction without reason rejected
+  const c2 = await req('POST', '/api/interviews', { cookie: hrCookie, json: { candidate_id: 'CAN-2004', candidate_name: 'Corr Test', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T09:00:00.000Z', round: 1 } });
+  assert.equal((await req('POST', `/api/interviews/${c2.body.id}/correct`, { cookie: hrCookie, json: { status: 'Cancelled' } })).status, 400);
+});
+
+test('R18 CSV import: valid rows created, per-row errors reported', async () => {
+  const csv = 'candidate_id,candidate_name,interviewer,start_time,round\nCAN-3001,Imported One,S. Iyer,2026-06-15T11:00:00.000Z,1\nCAN-3001,Dup Row,S. Iyer,2026-06-15T12:00:00.000Z,1\n,Broken Row,S. Iyer,2026-06-15T12:00:00.000Z,1';
+  const r = await req('POST', '/api/interviews/import', { cookie: hrCookie, json: { csv } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.created, 1);
+  assert.equal(r.body.errors.length, 2);
+});
+
+test('30-min slot CSV: bad-slot row is a row error, good rows still import at 30', async () => {
+  const csv = 'candidate_id,candidate_name,interviewer,start_time,round,slot_minutes\nCAN-3002,Slot Good,S. Iyer,2026-06-15T14:00:00.000Z,1,30\nCAN-3003,Slot Bad,S. Iyer,2026-06-15T15:00:00.000Z,1,45';
+  const r = await req('POST', '/api/interviews/import', { cookie: hrCookie, json: { csv } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.created, 1);
+  assert.equal(r.body.errors.length, 1);
+  assert.match(r.body.errors[0], /interview slot must be 30 minutes/);
+  assert.equal(r.body.interviews[0].slot_minutes, 30);
+  assert.equal(Date.parse(r.body.interviews[0].scheduled_end) - Date.parse(r.body.interviews[0].scheduled_start), 30 * 60000);
+});
+
+test('AC9/R10: SSE delivers live update to a second client within 5s', async () => {
+  const ac = new AbortController();
+  const res = await fetch(`${base}/api/events`, { headers: { cookie: hrCookie }, signal: ac.signal });
+  assert.equal(res.status, 200);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  const readUntil = async (needle, timeoutMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!buf.includes(needle)) {
+      if (Date.now() > deadline) throw new Error('SSE timeout waiting for ' + needle + '; got: ' + buf);
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value);
+    }
+  };
+  await readUntil('connected', 3000);
+  const created = await req('POST', '/api/interviews', { cookie: hrCookie, json: { candidate_id: 'CAN-4001', candidate_name: 'Live Push', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T13:00:00.000Z', round: 1 } });
+  assert.equal(created.status, 201);
+  await readUntil(`"id":${created.body.id}`, 5000);
+  ac.abort();
+});
+
+// ---- coverage-gap tests (MUST/SHOULD paths not exercised above) ----
+
+async function createIv(candidate_id, opts = {}) {
+  const r = await req('POST', '/api/interviews', {
+    cookie: hrCookie,
+    json: {
+      candidate_id,
+      candidate_name: opts.candidate_name || candidate_id + ' Person',
+      interviewer_name: opts.interviewer_name || 'S. Iyer',
+      scheduled_start: opts.scheduled_start || '2026-06-15T15:00:00.000Z',
+      round: opts.round || 1,
+    },
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  return r.body;
+}
+function verifyFormMissing(what) {
+  const fd = new FormData();
+  if (what !== 'photo') fd.append('photo', new Blob([PNG], { type: 'image/png' }), 'photo.png');
+  if (what !== 'idDoc') fd.append('idDoc', new Blob([JPG], { type: 'image/jpeg' }), 'id.jpg');
+  fd.append('idType', 'Passport');
+  fd.append('idLast4', '4821');
+  fd.append('photoMatches', 'true');
+  fd.append('nameMatches', 'true');
+  return fd;
+}
+
+test('R19/R20 verify: every missing/invalid piece -> 400 unchanged; success stores last4 and clears flag', async () => {
+  const iv = await createIv('CAN-VCHK');
+  const id = iv.id;
+  const flagged = await req('POST', `/api/interviews/${id}/flag`, { cookie: secCookie, json: { reason: 'Blurry ID photo' } });
+  assert.equal(flagged.status, 200);
+  assert.equal(flagged.body.flagged, true);
+
+  const variants = [
+    ['nameMatches missing', verifyForm({ omitNameMatch: true })],
+    ['idType missing', verifyForm({ omitType: true })],
+    ['invalid idType', verifyForm({ idType: 'Library Card' })],
+    ['idLast4 missing', verifyForm({ omitLast4: true })],
+    ['idLast4 longer than 4', verifyForm({ idLast4: '12345' })],
+    ['photo non-image bytes (.png name)', verifyForm({ photo: Buffer.from('not an image'), photoName: 'x.png' })],
+    ['photo file missing', verifyFormMissing('photo')],
+    ['idDoc file missing', verifyFormMissing('idDoc')],
+  ];
+  for (const [label, form] of variants) {
+    const r = await req('POST', `/api/interviews/${id}/verify`, { cookie: secCookie, form });
+    assert.equal(r.status, 400, `${label}: ${JSON.stringify(r.body)}`);
+    assert.ok(r.body.error, `${label} returns {error}`);
+  }
+  // non-multipart verify -> 400
+  assert.equal((await req('POST', `/api/interviews/${id}/verify`, { cookie: secCookie, json: { idType: 'Passport' } })).status, 400);
+  // role enforcement (R2): HR and Interviewer cannot verify
+  assert.equal((await req('POST', `/api/interviews/${id}/verify`, { cookie: hrCookie, form: verifyForm() })).status, 403);
+  assert.equal((await req('POST', `/api/interviews/${id}/verify`, { cookie: intCookie, form: verifyForm() })).status, 403);
+  // unknown interview -> 404
+  assert.equal((await req('POST', '/api/interviews/999999/verify', { cookie: secCookie, form: verifyForm() })).status, 404);
+
+  const still = await req('GET', `/api/interviews/${id}`, { cookie: hrCookie });
+  assert.equal(still.body.status, 'Interview Pending', 'failed verifies leave state unchanged');
+  assert.equal(still.body.flagged, true, 'failed verifies keep the flag');
+
+  const ok = await req('POST', `/api/interviews/${id}/verify`, { cookie: secCookie, form: verifyForm() });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.status, 'Appeared for Interview');
+  assert.equal(ok.body.id_last4, '4821');
+  assert.equal(ok.body.id_type, 'Passport');
+  assert.equal(ok.body.flagged, false, 'successful verification clears the flag');
+  assert.equal(ok.body.flag_reason, null);
+});
+
+test('R15 create validation: bad payloads -> 400 and nothing persisted; multiple rounds same day allowed (R6)', async () => {
+  const beforeIds = (await listToday()).interviews.map(i => i.id).sort((a, b) => a - b);
+  const badBodies = [
+    {},
+    { candidate_id: 'CAN-BAD1', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T10:00:00.000Z' },
+    { candidate_id: 'CAN-BAD1', candidate_name: 'X', scheduled_start: '2026-06-15T10:00:00.000Z' },
+    { candidate_id: 'CAN-BAD1', candidate_name: 'X', interviewer_name: 'S. Iyer', scheduled_start: 'not-a-date' },
+    { candidate_id: 'CAN-BAD1', candidate_name: 'X', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T10:00:00.000Z', round: 'abc' },
+  ];
+  for (const b of badBodies) {
+    const r = await req('POST', '/api/interviews', { cookie: hrCookie, json: b });
+    assert.equal(r.status, 400, `${JSON.stringify(b)} -> ${JSON.stringify(r.body)}`);
+    assert.ok(r.body.error);
+  }
+  const raw = await fetch(base + '/api/interviews', { method: 'POST', headers: { cookie: hrCookie, 'content-type': 'application/json' }, body: '{broken json' });
+  assert.equal(raw.status, 400);
+  assert.deepEqual(await raw.json(), { error: 'invalid JSON' });
+
+  const afterIds = (await listToday()).interviews.map(i => i.id).sort((a, b) => a - b);
+  assert.deepEqual(afterIds, beforeIds, 'rejected creates persist nothing');
+
+  await createIv('CAN-MR', { round: 1, scheduled_start: '2026-06-15T10:00:00.000Z' });
+  await createIv('CAN-MR', { round: 2, scheduled_start: '2026-06-15T12:00:00.000Z' }); // same candidate/day, next round: allowed
+  const dup = await req('POST', '/api/interviews', { cookie: hrCookie, json: { candidate_id: 'CAN-MR', candidate_name: 'Dup', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T13:00:00.000Z', round: 1 } });
+  assert.equal(dup.status, 400, 'same candidate+round+date stays unique');
+});
+
+test('No Show / Cancel endpoints: reason required, legal sources only, HR only', async () => {
+  const ns = await createIv('CAN-NS1');
+  assert.equal((await req('POST', `/api/interviews/${ns.id}/no-show`, { cookie: hrCookie, json: {} })).status, 400);
+  const stillPending = await req('GET', `/api/interviews/${ns.id}`, { cookie: hrCookie });
+  assert.equal(stillPending.body.status, 'Interview Pending');
+
+  const noShow = await req('POST', `/api/interviews/${ns.id}/no-show`, { cookie: hrCookie, json: { reason: 'Candidate did not arrive' } });
+  assert.equal(noShow.status, 200, JSON.stringify(noShow.body));
+  assert.equal(noShow.body.status, 'No Show');
+  const nsDetail = await req('GET', `/api/interviews/${ns.id}`, { cookie: hrCookie });
+  assert.ok(nsDetail.body.audit.some(a => a.action === 'NO_SHOW' && a.reason === 'Candidate did not arrive'));
+  assert.ok(nsDetail.body.comments.some(c => c.text === 'Candidate did not arrive'));
+
+  const appeared = await createIv('CAN-NS2');
+  await req('POST', `/api/interviews/${appeared.id}/verify`, { cookie: secCookie, form: verifyForm() });
+  // Appeared -> No Show is not a legal transition (spec section 3)
+  assert.equal((await req('POST', `/api/interviews/${appeared.id}/no-show`, { cookie: hrCookie, json: { reason: 'x' } })).status, 409);
+  const cancelled = await req('POST', `/api/interviews/${appeared.id}/cancel`, { cookie: hrCookie, json: { reason: 'Panel unavailable' } });
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  assert.equal(cancelled.body.status, 'Cancelled');
+
+  const ongoing = await createIv('CAN-NS3');
+  await req('POST', `/api/interviews/${ongoing.id}/verify`, { cookie: secCookie, form: verifyForm() });
+  await req('POST', `/api/interviews/${ongoing.id}/start`, { cookie: hrCookie, json: {} });
+  assert.equal((await req('POST', `/api/interviews/${ongoing.id}/cancel`, { cookie: hrCookie, json: { reason: 'x' } })).status, 409, 'cannot cancel an ongoing interview');
+
+  const pending = await createIv('CAN-NS4');
+  assert.equal((await req('POST', `/api/interviews/${pending.id}/no-show`, { cookie: secCookie, json: { reason: 'x' } })).status, 403, 'Security cannot mark No Show');
+});
+
+test('R17 PATCH guards: non-Pending -> 409, non-HR -> 403, unknown -> 404', async () => {
+  const iv = await createIv('CAN-PATCH1');
+  assert.equal((await req('PATCH', `/api/interviews/${iv.id}`, { cookie: secCookie, json: { candidate_name: 'Nope' } })).status, 403);
+  assert.equal((await req('PATCH', '/api/interviews/999999', { cookie: hrCookie, json: { candidate_name: 'Nope' } })).status, 404);
+  await req('POST', `/api/interviews/${iv.id}/verify`, { cookie: secCookie, form: verifyForm() });
+  assert.equal((await req('PATCH', `/api/interviews/${iv.id}`, { cookie: hrCookie, json: { candidate_name: 'Late Edit' } })).status, 409);
+  const detail = await req('GET', `/api/interviews/${iv.id}`, { cookie: hrCookie });
+  assert.equal(detail.body.candidate_name, 'CAN-PATCH1 Person', 'rejected edit leaves row unchanged');
+});
+
+test('Interviewer: runs own interview end-to-end; foreign start/complete/detail/comment -> 403', async () => {
+  const own = await createIv('CAN-INT1', { interviewer_name: 'R. Kulkarni' });
+  await req('POST', `/api/interviews/${own.id}/verify`, { cookie: secCookie, form: verifyForm() });
+  const started = await req('POST', `/api/interviews/${own.id}/start`, { cookie: intCookie, json: {} });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  assert.equal(started.body.status, 'Ongoing');
+  const done = await req('POST', `/api/interviews/${own.id}/complete`, { cookie: intCookie, json: { outcome: 'Rejected', comment: 'Not a fit' } });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal(done.body.status, 'Rejected');
+
+  const foreign = await createIv('CAN-INT2', { interviewer_name: 'S. Iyer' });
+  await req('POST', `/api/interviews/${foreign.id}/verify`, { cookie: secCookie, form: verifyForm() });
+  assert.equal((await req('POST', `/api/interviews/${foreign.id}/start`, { cookie: intCookie, json: {} })).status, 403);
+  assert.equal((await req('POST', `/api/interviews/${foreign.id}/complete`, { cookie: intCookie, json: { outcome: 'Move to Next Round' } })).status, 403);
+  assert.equal((await req('GET', `/api/interviews/${foreign.id}`, { cookie: intCookie })).status, 403);
+  assert.equal((await req('POST', `/api/interviews/${foreign.id}/comments`, { cookie: intCookie, json: { text: 'sneaky note' } })).status, 403);
+});
+
+test('R26 complete validation: invalid outcome 400, from Appeared 409, whitespace rejection comment 400, Move needs none', async () => {
+  const appeared = await createIv('CAN-COMP1');
+  await req('POST', `/api/interviews/${appeared.id}/verify`, { cookie: secCookie, form: verifyForm() });
+  assert.equal((await req('POST', `/api/interviews/${appeared.id}/complete`, { cookie: hrCookie, json: { outcome: 'Rejected', comment: 'x' } })).status, 409);
+
+  const ongoing = await createIv('CAN-COMP2');
+  await req('POST', `/api/interviews/${ongoing.id}/verify`, { cookie: secCookie, form: verifyForm() });
+  await req('POST', `/api/interviews/${ongoing.id}/start`, { cookie: hrCookie, json: {} });
+  assert.equal((await req('POST', `/api/interviews/${ongoing.id}/complete`, { cookie: hrCookie, json: { outcome: 'Ongoing' } })).status, 400);
+  assert.equal((await req('POST', `/api/interviews/${ongoing.id}/complete`, { cookie: hrCookie, json: { outcome: 'Banana' } })).status, 400);
+  const ws = await req('POST', `/api/interviews/${ongoing.id}/complete`, { cookie: hrCookie, json: { outcome: 'Rejected', comment: '   ' } });
+  assert.equal(ws.status, 400);
+  assert.deepEqual(ws.body, { error: 'comment is required when rejecting' });
+
+  const moved = await req('POST', `/api/interviews/${ongoing.id}/complete`, { cookie: hrCookie, json: { outcome: 'Move to Next Round' } });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  assert.equal(moved.body.status, 'Move to Next Round');
+  assert.equal(moved.body.outcome, 'Move to Next Round');
+  assert.ok(moved.body.ended_at);
+  assert.equal(typeof moved.body.elapsed_seconds, 'number');
+  assert.equal(moved.body.is_overrun, false);
+});
+
+test('R27 comments: empty/whitespace -> 400, unknown -> 404, latest_comment is the most recent', async () => {
+  const iv = await createIv('CAN-CMT1');
+  assert.equal((await req('POST', `/api/interviews/${iv.id}/comments`, { cookie: hrCookie, json: { text: '' } })).status, 400);
+  assert.equal((await req('POST', `/api/interviews/${iv.id}/comments`, { cookie: hrCookie, json: { text: '   ' } })).status, 400);
+  assert.equal((await req('POST', '/api/interviews/999999/comments', { cookie: hrCookie, json: { text: 'hi' } })).status, 404);
+
+  assert.equal((await req('POST', `/api/interviews/${iv.id}/comments`, { cookie: hrCookie, json: { text: 'first note' } })).status, 201);
+  clock.advance(1000);
+  assert.equal((await req('POST', `/api/interviews/${iv.id}/comments`, { cookie: hrCookie, json: { text: 'second note' } })).status, 201);
+
+  const row = byCandidate((await listToday()).interviews, 'CAN-CMT1');
+  assert.equal(row.latest_comment, 'second note');
+  const detail = await req('GET', `/api/interviews/${iv.id}`, { cookie: hrCookie });
+  assert.deepEqual(detail.body.comments.map(c => c.text), ['first note', 'second note']);
+  for (const c of detail.body.comments) { assert.ok(c.author_name); assert.ok(c.created_at); }
+  assert.equal(detail.body.comments[0].author_name, 'HR Coordinator');
+});
+
+test('R35 audit trail: flag -> verify -> start -> comment -> reject records every action with actor/from/to', async () => {
+  const iv = await createIv('CAN-AUD1');
+  await req('POST', `/api/interviews/${iv.id}/flag`, { cookie: secCookie, json: { reason: 'Photo unclear' } });
+  await req('POST', `/api/interviews/${iv.id}/verify`, { cookie: secCookie, form: verifyForm() });
+  await req('POST', `/api/interviews/${iv.id}/start`, { cookie: hrCookie, json: {} });
+  await req('POST', `/api/interviews/${iv.id}/comments`, { cookie: hrCookie, json: { text: 'Strong fundamentals' } });
+  clock.advance(2 * 60000);
+  const done = await req('POST', `/api/interviews/${iv.id}/complete`, { cookie: hrCookie, json: { outcome: 'Rejected', comment: 'Gaps in testing depth' } });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal(done.body.outcome, 'Rejected');
+
+  const detail = await req('GET', `/api/interviews/${iv.id}`, { cookie: hrCookie });
+  const actions = detail.body.audit.map(a => a.action);
+  const order = ['CREATED', 'FLAGGED', 'VERIFIED', 'STARTED', 'COMMENT', 'COMPLETED'];
+  let pos = -1;
+  for (const a of order) {
+    const i = actions.indexOf(a, pos + 1);
+    assert.ok(i > pos, `audit order contains ${a} after position ${pos}; got ${actions.join(',')}`);
+    pos = i;
+  }
+  for (const a of detail.body.audit) { assert.ok(a.actor_id != null); assert.ok(a.created_at); assert.ok(a.actor_role); }
+  const verified = detail.body.audit.find(a => a.action === 'VERIFIED');
+  assert.equal(verified.actor_role, 'SECURITY');
+  assert.equal(verified.from_status, 'Interview Pending');
+  assert.equal(verified.to_status, 'Appeared for Interview');
+  const flagged = detail.body.audit.find(a => a.action === 'FLAGGED');
+  assert.equal(flagged.reason, 'Photo unclear');
+  const completed = detail.body.audit.find(a => a.action === 'COMPLETED');
+  assert.equal(completed.to_status, 'Rejected');
+  assert.equal(completed.reason, 'Gaps in testing depth');
+  assert.ok(detail.body.comments.some(c => c.text === 'Strong fundamentals'));
+  assert.ok(detail.body.comments.some(c => c.text === 'Gaps in testing depth'));
+
+  const frozen = detail.body.elapsed_seconds;
+  clock.advance(5 * 60000);
+  const later = await req('GET', `/api/interviews/${iv.id}`, { cookie: hrCookie });
+  assert.equal(later.body.elapsed_seconds, frozen, 'final duration stays frozen after completion (R25a)');
+});
+
+test('R28/R32/R33 alert boundaries: waiting >20min, overrun strictly >30min fires once, red at 2x, ack HR-only and idempotent', async () => {
+  const iv = await createIv('CAN-OVR1', { scheduled_start: '2026-06-15T16:00:00.000Z' });
+  await req('POST', `/api/interviews/${iv.id}/verify`, { cookie: secCookie, form: verifyForm() });
+
+  let row = byCandidate((await listToday()).interviews, 'CAN-OVR1');
+  assert.equal(row.waiting_too_long, false);
+  assert.equal(row.elapsed_seconds, null, 'no timer before start');
+
+  clock.advance(20 * 60000); // exactly 20 min appeared: not yet waiting-too-long
+  row = byCandidate((await listToday()).interviews, 'CAN-OVR1');
+  assert.equal(row.waiting_too_long, false);
+  clock.advance(1000);
+  row = byCandidate((await listToday()).interviews, 'CAN-OVR1');
+  assert.equal(row.waiting_too_long, true);
+
+  await req('POST', `/api/interviews/${iv.id}/start`, { cookie: hrCookie, json: {} });
+  clock.advance(30 * 60000); // exactly one slot: no overrun yet (AC4 boundary)
+  row = byCandidate((await listToday()).interviews, 'CAN-OVR1');
+  assert.equal(row.is_overrun, false);
+  assert.equal(row.alert_fired_at, null);
+  assert.equal(row.alert_just_fired, false);
+
+  clock.advance(1000); // 30:01 elapsed
+  const first = byCandidate((await listToday()).interviews, 'CAN-OVR1');
+  assert.equal(first.is_overrun, true);
+  assert.equal(first.alert_just_fired, true, 'first read claims the alert (toast fires once)');
+  assert.ok(first.alert_fired_at);
+  const second = byCandidate((await listToday()).interviews, 'CAN-OVR1');
+  assert.equal(second.alert_just_fired, false, 'no second claim after reload (R29)');
+
+  const secFresh = await login('sec1', 'sec1234'); // shared sec session idle-expired during the clock advances above
+  assert.equal((await req('POST', `/api/interviews/${iv.id}/ack-alert`, { cookie: secFresh, json: {} })).status, 403, 'only HR acknowledges');
+  const ack1 = await req('POST', `/api/interviews/${iv.id}/ack-alert`, { cookie: hrCookie, json: {} });
+  assert.equal(ack1.status, 200);
+  assert.ok(ack1.body.alert_ack_at);
+  const ack2 = await req('POST', `/api/interviews/${iv.id}/ack-alert`, { cookie: hrCookie, json: {} });
+  assert.equal(ack2.status, 200);
+  assert.equal(ack2.body.alert_ack_at, ack1.body.alert_ack_at, 're-acknowledge is a no-op');
+
+  clock.advance(30 * 60000); // elapsed 60:01 -> past 2x threshold
+  row = byCandidate((await listToday()).interviews, 'CAN-OVR1');
+  assert.equal(row.is_overrun, true, 'highlight kept after ack (R30)');
+  assert.equal(row.is_red_level, true, 'red at 2x threshold (R32)');
+});
+
+test('R1 auth edges: login validation, HttpOnly cookie, logout invalidates, /api/users HR-only without hashes, SSE 401, unknown ids 404', async () => {
+  assert.equal((await req('POST', '/api/auth/login', { json: {} })).status, 400);
+  assert.equal((await req('POST', '/api/auth/login', { json: { username: 'hr1' } })).status, 400);
+  assert.equal((await req('POST', '/api/auth/login', { json: { username: 'ghost', password: 'x' } })).status, 401);
+
+  const loginRes = await fetch(base + '/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'hr1', password: 'hr1234' }) });
+  assert.equal(loginRes.status, 200);
+  const setCookie = loginRes.headers.getSetCookie()[0];
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /SameSite=Lax/);
+
+  const throwaway = await login('sec1', 'sec1234');
+  assert.equal((await req('POST', '/api/auth/logout', { cookie: throwaway, json: {} })).status, 200);
+  assert.equal((await req('GET', '/api/auth/me', { cookie: throwaway })).status, 401, 'logged-out cookie is dead');
+
+  const users = await req('GET', '/api/users', { cookie: hrCookie });
+  assert.equal(users.status, 200);
+  assert.ok(users.body.users.length >= 3);
+  for (const u of users.body.users) { assert.ok(!('password_hash' in u)); assert.ok(!('password' in u)); }
+  assert.ok(!JSON.stringify(users.body).includes('scrypt'), 'password hashes never leave the server');
+  const secFresh2 = await login('sec1', 'sec1234'); // shared sec session idle-expired during earlier clock advances
+  assert.equal((await req('GET', '/api/users', { cookie: secFresh2 })).status, 403);
+  assert.equal((await req('GET', '/api/users')).status, 401);
+
+  assert.equal((await req('GET', '/api/events')).status, 401, 'SSE requires login');
+  const unknown = await req('GET', '/api/interviews/999999', { cookie: hrCookie });
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.body.error, 'interview not found');
+  assert.equal((await req('POST', '/api/interviews/999999/start', { cookie: hrCookie, json: {} })).status, 404);
+});
+
+test('Origin check: cross-origin POST -> 403, same-origin POST -> 201 (CSRF defence)', async () => {
+  const http = require('http');
+  const port = server.address().port;
+  function postWithOrigin(origin) {
+    return new Promise((resolve, reject) => {
+      const data = JSON.stringify({ candidate_id: 'CAN-ORIG1', candidate_name: 'Origin Test', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T17:00:00.000Z', round: 1 });
+      const r = http.request({ host: '127.0.0.1', port, path: '/api/interviews', method: 'POST', headers: { 'content-type': 'application/json', cookie: hrCookie, origin, 'content-length': Buffer.byteLength(data) } }, res => {
+        let b = ''; res.on('data', c => b += c); res.on('end', () => resolve({ status: res.statusCode, body: b }));
+      });
+      r.on('error', reject); r.end(data);
+    });
+  }
+  const foreign = await postWithOrigin('http://evil.example');
+  assert.equal(foreign.status, 403, foreign.body);
+  const same = await postWithOrigin(`http://127.0.0.1:${port}`);
+  assert.equal(same.status, 201, same.body);
+});
+
+test('Config: seed:false empty today (R13), ALERT_THRESHOLD override fires early while slot stays 30, SECURITY_CAN_SEE_COMMENTS=true exposes comments', async () => {
+  const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'ims-cfg-'));
+  const clock3 = new FakeClock(T0);
+  const srv3 = createServer({ dataDir: dir3, clock: clock3, tz: 'Asia/Kolkata', seed: false, alertThresholdMinutes: 1, securityCanSeeComments: true });
+  await new Promise(r => srv3.listen(0, '127.0.0.1', r));
+  const base3 = `http://127.0.0.1:${srv3.address().port}`;
+  async function req3(method, p, opts = {}) {
+    const headers = {};
+    if (opts.cookie) headers.cookie = opts.cookie;
+    let body;
+    if (opts.json !== undefined) { headers['content-type'] = 'application/json'; body = JSON.stringify(opts.json); }
+    else if (opts.form) body = opts.form;
+    const res = await fetch(base3 + p, { method, headers, body, redirect: 'manual' });
+    const text = await res.text();
+    let parsed; try { parsed = JSON.parse(text); } catch { parsed = text; }
+    return { status: res.status, body: parsed, headers: res.headers };
+  }
+  try {
+    const l1 = await req3('POST', '/api/auth/login', { json: { username: 'hr1', password: 'hr1234' } });
+    assert.equal(l1.status, 200);
+    const hr3 = l1.headers.getSetCookie()[0].split(';')[0];
+    const empty = await req3('GET', '/api/interviews?date=today', { cookie: hr3 });
+    assert.deepEqual(empty.body.interviews, [], 'no seed -> empty today list, no crash (R13)');
+
+    const created = await req3('POST', '/api/interviews', { cookie: hr3, json: { candidate_id: 'CAN-CFG1', candidate_name: 'Config Test', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T10:00:00.000Z', round: 1 } });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const cid = created.body.id;
+    assert.equal((await req3('POST', `/api/interviews/${cid}/comments`, { cookie: hr3, json: { text: 'cfg-visible' } })).status, 201);
+
+    const l2 = await req3('POST', '/api/auth/login', { json: { username: 'sec1', password: 'sec1234' } });
+    const sec3 = l2.headers.getSetCookie()[0].split(';')[0];
+    const secList = await req3('GET', '/api/interviews?date=today', { cookie: sec3 });
+    const row3 = secList.body.interviews.find(i => i.candidate_id === 'CAN-CFG1');
+    assert.equal(row3.latest_comment, 'cfg-visible', 'SECURITY_CAN_SEE_COMMENTS=true lets Security see latest comment');
+    assert.equal(row3.slot_minutes, 30, 'booked slot unchanged by alert override');
+    assert.equal(row3.alert_threshold_minutes, 1);
+    assert.equal(Date.parse(row3.scheduled_end) - Date.parse(row3.scheduled_start), 30 * 60000);
+
+    const fd = new FormData();
+    fd.append('photo', new Blob([PNG], { type: 'image/png' }), 'photo.png');
+    fd.append('idDoc', new Blob([JPG], { type: 'image/jpeg' }), 'id.jpg');
+    fd.append('idType', 'Passport'); fd.append('idLast4', '4821');
+    fd.append('photoMatches', 'true'); fd.append('nameMatches', 'true');
+    assert.equal((await req3('POST', `/api/interviews/${cid}/verify`, { cookie: sec3, form: fd })).status, 200);
+    assert.equal((await req3('POST', `/api/interviews/${cid}/start`, { cookie: hr3, json: {} })).status, 200);
+    clock3.advance(61000);
+    const after = await req3('GET', '/api/interviews?date=today', { cookie: hr3 });
+    const row4 = after.body.interviews.find(i => i.candidate_id === 'CAN-CFG1');
+    assert.equal(row4.elapsed_seconds, 61);
+    assert.equal(row4.is_overrun, true, '1-minute override fires overrun well inside the 30-min slot');
+  } finally {
+    srv3.closeAllConnections && srv3.closeAllConnections();
+    await new Promise(r => srv3.close(r));
+    fs.rmSync(dir3, { recursive: true, force: true });
+  }
+});
+
+test('Static UI contract: empty state, search/filters/tiles, 80-char truncation, single 1s tick, server-clock offset, toast dedupe', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+  const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  assert.ok(html.includes('No interviews today'), 'R13 empty state is explicit, not a blank table');
+  for (const id of ['id="search"', 'id="status-filter"', 'id="interviewer-filter"', 'id="tiles"', 'id="empty-state"']) {
+    assert.ok(html.includes(id), `dashboard control present: ${id}`);
+  }
+  assert.ok(js.includes('slice(0, 80)'), 'R8 latest comment truncated to 80 chars');
+  assert.ok(js.includes('setInterval(updateTimers, 1000)'), 'R25b one shared 1s tick drives all row timers');
+  assert.ok(js.includes('document.hidden') && js.includes('visibilitychange'), 'R25b timers pause hidden / resync on return');
+  assert.ok(js.includes('setOffsetFrom') && js.includes('server_now'), 'R25 timers derive from server_now offset, never browser clock alone');
+  assert.ok(js.includes('ims-toast:'), 'R29 toast deduped per interview/start/alert');
+  assert.ok(js.includes('alert_just_fired'), 'R29 toast triggered only on the claiming read');
+});
+
+test('R1: session idle-expires after 30 min of inactivity (fake clock)', async () => {
+  const c = await login('hr1', 'hr1234');
+  clock.advance(31 * 60000);
+  assert.equal((await req('GET', '/api/auth/me', { cookie: c })).status, 401);
+});

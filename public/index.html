@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Interview Management System — Today</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div id="login-view" hidden>
+  <main class="login-card">
+    <h1>Interview Management System</h1>
+    <p>Sign in to view today's interviews.</p>
+    <form id="login-form">
+      <label>Username <input id="login-username" name="username" autocomplete="username" required></label>
+      <label>Password <input id="login-password" name="password" type="password" autocomplete="current-password" required></label>
+      <button type="submit">Log in</button>
+      <p id="login-error" class="error" role="alert"></p>
+    </form>
+    <p class="hint">Demo: <code>hr1 / hr1234</code> &middot; <code>sec1 / sec1234</code> &middot; <code>int1 / int1234</code></p>
+  </main>
+</div>
+
+<div id="app-view" hidden>
+  <header>
+    <h1>Today's Interviews</h1>
+    <span id="header-meta"></span>
+    <span id="current-user"></span>
+    <button id="logout-btn" type="button">Log out</button>
+  </header>
+
+  <section id="tiles" aria-label="Counts by status"></section>
+
+  <section id="filters" aria-label="Search and filters">
+    <input id="search" type="search" placeholder="Search candidate name or ID" aria-label="Search by candidate name or ID">
+    <select id="status-filter" aria-label="Filter by status">
+      <option value="">All statuses</option>
+    </select>
+    <select id="interviewer-filter" aria-label="Filter by interviewer">
+      <option value="">All interviewers</option>
+    </select>
+    <button id="create-toggle" type="button">New interview</button>
+    <button id="csv-toggle" type="button">Import CSV</button>
+  </section>
+
+  <form id="create-form" hidden>
+    <h2>Create interview</h2>
+    <label>Candidate ID <input name="candidate_id" required placeholder="CAN-1042"></label>
+    <label>Candidate name <input name="candidate_name" required></label>
+    <label>Interviewer name <input name="interviewer_name" required></label>
+    <label>Scheduled start <input name="scheduled_start" type="datetime-local" required></label>
+    <p class="hint"><span id="slot-label">30-minute slot</span> <span id="slot-preview" aria-live="polite"></span></p>
+    <label>Round <input name="round" type="number" min="1" value="1" required></label>
+    <button type="submit">Create</button>
+    <p class="error form-error"></p>
+  </form>
+
+  <form id="csv-form" hidden>
+    <h2>Import a day's schedule (CSV)</h2>
+    <p class="hint">Header: <code>candidate_id,candidate_name,interviewer,start_time,round</code></p>
+    <textarea name="csv" rows="6" cols="70" placeholder="candidate_id,candidate_name,interviewer,start_time,round"></textarea>
+    <button type="submit">Import</button>
+    <p class="error form-error"></p>
+    <ul id="csv-errors"></ul>
+  </form>
+
+  <main id="table-wrap">
+    <div id="empty-state" hidden>No interviews today. Interviews scheduled for today will appear here.</div>
+    <table id="today-table">
+      <thead><tr><th>ID</th><th>Candidate Name</th><th>Interviewer Name</th><th>Status</th><th>Comments</th></tr></thead>
+      <tbody id="today-body"></tbody>
+    </table>
+  </main>
+
+  <aside id="detail-panel" hidden aria-label="Interview details"></aside>
+  <footer id="footer-meta"></footer>
+</div>
+
+<div id="toasts" aria-live="polite" aria-atomic="false"></div>
+<script src="/app.js"></script>
+</body>
+</html>
