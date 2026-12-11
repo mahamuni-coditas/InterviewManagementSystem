@@ -793,6 +793,52 @@ test('Search label (FR-1/2/3): #search reads exactly "Search", old wording gone,
   assert.ok(js.includes("$('#search').addEventListener('input'"), 'FR-2: live filtering on input (id contract)');
 });
 
+test('Logout placement (FR-1..5): single #logout-btn pushed to header right, inside #app-view only, click wiring + responsive wrap preserved', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+  const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'styles.css'), 'utf8');
+  // FR-2: exactly one Logout button (and one handler / one placement rule) anywhere.
+  assert.equal((html.match(/id="logout-btn"/g) || []).length, 1, 'FR-2: exactly one #logout-btn in markup');
+  assert.equal((js.match(/\$\('#logout-btn'\)/g) || []).length, 1, 'FR-2/4: exactly one #logout-btn click handler');
+  assert.equal((css.match(/#logout-btn/g) || []).length, 1, 'FR-1: exactly one #logout-btn placement rule');
+  // Native-button contract: id selector used by app.js, type, and visible accessible name stay frozen.
+  const btnMatch = html.match(/<button[^>]*\bid="logout-btn"[^>]*>([^<]*)<\/button>/);
+  assert.ok(btnMatch, 'native <button id="logout-btn"> present');
+  assert.ok(btnMatch[0].includes('type="button"'), '#logout-btn keeps type="button"');
+  assert.equal(btnMatch[1].trim(), 'Log out', '#logout-btn visible label/accessible name is "Log out"');
+  // FR-1/FR-3 structure: last header child (so margin-left:auto pushes it right, DOM/tab order unchanged),
+  // inside #app-view's header, and absent from the login view.
+  const headerInner = html.match(/<header>([\s\S]*?)<\/header>/)?.[1];
+  assert.ok(headerInner, 'app header present');
+  assert.ok(headerInner.includes('id="logout-btn"'), 'FR-1: #logout-btn inside <header>');
+  assert.ok(headerInner.trimEnd().endsWith('</button>'), 'FR-1: #logout-btn is the last header item');
+  const order = ['<h1>', 'id="header-meta"', 'id="current-user"', 'id="logout-btn"'].map(s => headerInner.indexOf(s));
+  assert.ok(order.every(i => i >= 0) && order[0] < order[1] && order[1] < order[2] && order[2] < order[3], 'header order h1 -> meta -> current-user -> Log out unchanged');
+  const loginStart = html.indexOf('id="login-view"');
+  const appStart = html.indexOf('id="app-view"');
+  assert.ok(loginStart >= 0 && appStart > loginStart, 'login/app views present in order');
+  assert.ok(!html.slice(loginStart, appStart).includes('logout-btn'), 'FR-3: no Logout button on the login view');
+  assert.ok(html.slice(appStart).includes('id="logout-btn"'), 'FR-3: Logout button inside #app-view');
+  // FR-1 placement + responsive NFR: auto margin in the existing flex header, existing padding,
+  // wrap retained for narrow viewports, no absolute/float workaround, focus outline retained.
+  const logoutRule = css.match(/#logout-btn\s*\{([^}]*)\}/)?.[1];
+  assert.ok(logoutRule, 'FR-1: #logout-btn CSS rule present');
+  assert.match(logoutRule, /margin-left\s*:\s*auto\b/, 'FR-1: margin-left:auto pushes button to header right edge');
+  assert.ok(!/position\s*:/.test(logoutRule) && !/float\s*:/.test(logoutRule), 'FR-1: no absolute/fixed/float placement for #logout-btn');
+  const headerRule = css.match(/^header\s*\{([^}]*)\}/m)?.[1];
+  assert.ok(headerRule, 'header CSS rule present');
+  assert.match(headerRule, /display\s*:\s*flex/, 'header remains a flex row');
+  assert.match(headerRule, /flex-wrap\s*:\s*wrap\b/, 'NFR responsive: flex-wrap retained so button wraps right-aligned instead of overflowing/clipping');
+  assert.match(headerRule, /padding\s*:\s*\.8rem\s+1\.2rem/, 'FR-1: button aligns to existing header padding, no new offsets');
+  assert.ok(css.includes(':focus-visible'), 'NFR accessibility: :focus-visible outline retained');
+  // FR-4 behaviour wiring preserved (API invalidation itself is covered by the R1 auth test above).
+  const handlerLine = js.split(/\r?\n/).find(l => l.includes("$('#logout-btn')"));
+  assert.ok(handlerLine, 'FR-4: #logout-btn handler present');
+  assert.ok(handlerLine.includes(".addEventListener('click'"), 'FR-4: handler is a click listener');
+  assert.ok(handlerLine.includes('/api/auth/logout'), 'FR-4: click still posts to /api/auth/logout');
+  assert.ok(handlerLine.includes('showLogin()'), 'FR-4: click still returns to the login view');
+});
+
 test('R1: session idle-expires after 30 min of inactivity (fake clock)', async () => {
   const c = await login('hr1', 'hr1234');
   clock.advance(31 * 60000);

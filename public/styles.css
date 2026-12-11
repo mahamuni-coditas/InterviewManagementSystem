@@ -10,6 +10,7 @@ input, select, textarea { font:inherit; padding:.4rem; border:1px solid #9fb0c3;
 :focus-visible { outline:3px solid var(--focus); outline-offset:2px; }
 header { display:flex; gap:1rem; align-items:center; flex-wrap:wrap; padding:.8rem 1.2rem; background:#fff; border-bottom:1px solid var(--line); }
 header h1 { font-size:1.25rem; margin:0; }
+#logout-btn { margin-left: auto; flex-shrink: 0; }
 main, section, footer { margin:1rem 1.2rem; }
 .login-card { max-width:420px; margin:8vh auto; background:#fff; border:1px solid var(--line); border-radius:10px; padding:1.5rem; }
 .login-card label, form label { display:block; margin:.6rem 0; }
