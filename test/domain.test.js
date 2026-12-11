@@ -79,3 +79,64 @@ test('state machine: legal pairs and normalisation', () => {
   assert.equal(SM.normalizeStatus('APPEARED_FOR_INTERVIEW'), 'Appeared for Interview');
   assert.equal(SM.normalizeOutcome('move_to_next_round'), 'Move to Next Round');
 });
+
+// ---- gap coverage: formatter/parse edges, waiting alert, full state matrix ----
+
+test('R25 formatElapsed edges: negative/null clamp to 00:00, sub-second floors', () => {
+  assert.equal(formatElapsed(-5000), '00:00');
+  assert.equal(formatElapsed(null), '00:00');
+  assert.equal(formatElapsed(59999), '00:59');
+  assert.equal(formatElapsed(3599999), '59:59');
+});
+
+test('parseScheduled edges: null/empty/garbage -> null, date-only -> 09:00 in tz, numeric passthrough', () => {
+  assert.equal(parseScheduled(null, 'Asia/Kolkata'), null);
+  assert.equal(parseScheduled('', 'Asia/Kolkata'), null);
+  assert.equal(parseScheduled('garbage', 'Asia/Kolkata'), null);
+  assert.equal(new Date(parseScheduled('2026-06-15', 'Asia/Kolkata')).toISOString(), '2026-06-15T03:30:00.000Z');
+  assert.equal(parseScheduled(12345, 'Asia/Kolkata'), 12345);
+  assert.equal(slotEndMs(null), null);
+});
+
+test('R33 waiting alert: strictly greater than waitingMinutes, Appeared only', () => {
+  const iv = { status: 'Appeared for Interview', appeared_at: 1000 };
+  assert.equal(alertState(iv, 1000 + 20 * 60000, 30, 2, 20).waitingTooLong, false); // exactly 20:00
+  assert.equal(alertState(iv, 1000 + 20 * 60000 + 1, 30, 2, 20).waitingTooLong, true);
+  assert.equal(alertState({ status: 'Appeared for Interview' }, 999999999, 30, 2, 20).waitingTooLong, false); // no appeared_at
+  assert.equal(alertState({ status: 'Ongoing', started_at: 0, appeared_at: 0 }, 60 * 60000, 30, 2, 20).waitingTooLong, false);
+  assert.equal(alertState({ status: 'Ongoing' }, 999999999, 30).overrun, false); // no started_at
+});
+
+test('state machine: full transition matrix (spec section 3)', () => {
+  const S = SM.STATUS;
+  const legal = [
+    [S.PENDING, S.APPEARED], [S.PENDING, S.NO_SHOW], [S.PENDING, S.CANCELLED],
+    [S.APPEARED, S.ONGOING], [S.APPEARED, S.CANCELLED],
+    [S.ONGOING, S.REJECTED], [S.ONGOING, S.NEXT_ROUND],
+  ];
+  for (const [f, t] of legal) assert.equal(SM.canTransition(f, t), true, `${f} -> ${t}`);
+  const illegal = [
+    [S.PENDING, S.ONGOING], [S.PENDING, S.REJECTED], [S.PENDING, S.NEXT_ROUND], [S.PENDING, S.PENDING],
+    [S.APPEARED, S.PENDING], [S.APPEARED, S.REJECTED], [S.APPEARED, S.NO_SHOW], [S.APPEARED, S.NEXT_ROUND],
+    [S.ONGOING, S.PENDING], [S.ONGOING, S.APPEARED], [S.ONGOING, S.CANCELLED], [S.ONGOING, S.NO_SHOW],
+    [S.REJECTED, S.ONGOING], [S.REJECTED, S.PENDING], [S.NEXT_ROUND, S.ONGOING],
+    [S.NO_SHOW, S.PENDING], [S.CANCELLED, S.PENDING], ['Bogus', S.ONGOING],
+  ];
+  for (const [f, t] of illegal) assert.equal(SM.canTransition(f, t), false, `${f} -> ${t}`);
+});
+
+test('status/outcome/id-type normalisation edges', () => {
+  assert.equal(SM.normalizeStatus(null), null);
+  assert.equal(SM.normalizeStatus(''), null);
+  assert.equal(SM.normalizeStatus(' garbage '), null);
+  assert.equal(SM.normalizeStatus('  PENDING '), 'Interview Pending');
+  assert.equal(SM.normalizeOutcome('Ongoing'), null);
+  assert.equal(SM.normalizeOutcome(null), null);
+  assert.equal(SM.normalizeOutcome('Rejected'), 'Rejected');
+  assert.equal(SM.normalizeIdType('passport'), 'Passport');
+  assert.equal(SM.normalizeIdType('Driving License'), 'Driving licence');
+  assert.equal(SM.normalizeIdType('govt id'), 'Government ID');
+  assert.equal(SM.normalizeIdType('Company_ID'), 'Company ID');
+  assert.equal(SM.normalizeIdType('Library Card'), null);
+  assert.equal(SM.normalizeIdType(null), null);
+});
