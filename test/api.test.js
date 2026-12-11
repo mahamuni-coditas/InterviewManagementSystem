@@ -72,7 +72,7 @@ function byCandidate(list, cid) { return list.find(i => i.candidate_id === cid);
 test('AC1: dashboard HTML has exactly the five headers in order', () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
   const thead = html.match(/<thead><tr>(.*?)<\/tr><\/thead>/s)[1];
-  const headers = [...thead.matchAll(/<th>([^<]+)<\/th>/g)].map(m => m[1]);
+  const headers = [...thead.matchAll(/<th[^>]*>(.*?)<\/th>/g)].map(m => m[1].replace(/<[^>]+>/g, '').trim());
   assert.deepEqual(headers, ['ID', 'Candidate Name', 'Interviewer Name', 'Status', 'Comments']);
 });
 
@@ -843,4 +843,34 @@ test('R1: session idle-expires after 30 min of inactivity (fake clock)', async (
   const c = await login('hr1', 'hr1234');
   clock.advance(31 * 60000);
   assert.equal((await req('GET', '/api/auth/me', { cookie: c })).status, 401);
+});
+
+test('Sorting (all columns): five sort buttons with frozen words, raw-field comparator, aria-sort toggle, reset on login, no persistence, audit table untouched', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+  const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'styles.css'), 'utf8');
+  // Five native buttons with the five data-sort keys; visible words frozen (AC1 above covers text/order).
+  const buttons = [...html.matchAll(/<button[^>]*class="sort-btn"[^>]*data-sort="([^"]+)"[^>]*>([^<]+)<\/button>/g)];
+  assert.equal(buttons.length, 5, 'exactly five .sort-btn buttons');
+  assert.deepEqual(buttons.map(m => m[1]), ['candidate_id', 'candidate_name', 'interviewer_name', 'status', 'comments']);
+  assert.deepEqual(buttons.map(m => m[2].trim()), ['ID', 'Candidate Name', 'Interviewer Name', 'Status', 'Comments']);
+  for (const m of buttons) assert.ok(m[0].includes('type="button"'), 'sort button is type="button"');
+  // app.js: in-memory state, key->accessor map over raw DTO fields, collators, render-path hook.
+  assert.ok(js.includes('sortKey: null') && js.includes("sortDir: 'asc'"), 'sort state initialised (server order = no key)');
+  for (const k of ['candidate_id', 'candidate_name', 'interviewer_name', 'status', 'comments']) assert.ok(js.includes(`${k}:`), `sort accessor for ${k}`);
+  assert.ok(js.includes('iv.latest_comment || iv.latestComment'), 'comments key uses raw latest_comment fallback, untruncated');
+  assert.ok(js.includes("sensitivity: 'base'") && js.includes('numeric: true'), 'case-insensitive + numeric-aware collation');
+  assert.ok(js.includes('function sortRows(') && js.includes('sortRows(filtered())'), 'sorting hooks into renderTable() via filtered() copy');
+  assert.ok(!js.includes('state.interviews.sort('), 'state.interviews never sorted/mutated in place');
+  // Toggle + aria-sort sync + CSS arrows share aria-sort as single source of truth.
+  assert.ok(js.includes('function syncSortHeader(') && js.includes("setAttribute('aria-sort'") && js.includes("removeAttribute('aria-sort')"), 'syncSortHeader is sole aria-sort writer');
+  assert.ok(js.includes("state.sortDir === 'asc' ? 'desc' : 'asc'"), 'same-header click flips direction');
+  assert.ok(js.includes("state.sortDir = 'asc'"), 'new-header click starts ascending');
+  assert.ok(css.includes('.sort-btn') && css.includes('aria-sort="ascending"') && css.includes('aria-sort="descending"'), 'CSS arrows keyed off aria-sort');
+  // Reset on re-login (showLogin clears sort state + re-syncs); reload resets via fresh state literal.
+  assert.ok(js.includes("state.sortKey = null; state.sortDir = 'asc'; syncSortHeader();"), 'showLogin resets sort state');
+  // No persistence of the sort choice anywhere.
+  assert.ok(!/localStorage[^\n]*sort/i.test(js) && !js.includes('localStorage'), 'sort choice never persisted to localStorage');
+  // Audit-table (detail panel) markup untouched / out of scope.
+  assert.ok(js.includes('<th>When</th><th>Action</th><th>From</th><th>To</th><th>By</th><th>Reason</th>'), 'audit table headers unchanged');
 });
