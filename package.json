@@ -1,0 +1,15 @@
+{
+  "name": "interview-management-system",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Interview Management System: single-process Node dashboard (HR / Security / Interviewer) with server-clock timers, gate verification and overrun alerts.",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "seed": "node src/seed-cli.js",
+    "test": "node --test test/api.test.js test/domain.test.js"
+  }
+}
