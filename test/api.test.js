@@ -770,6 +770,29 @@ test('Static UI contract: empty state, search/filters/tiles, 80-char truncation,
   assert.ok(js.includes('alert_just_fired'), 'R29 toast triggered only on the claiming read');
 });
 
+test('Search label (FR-1/2/3): #search reads exactly "Search", old wording gone, matching + protected labels unchanged', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+  const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  // FR-1: scope assertions to the #search element itself (the #filters section's
+  // aria-label="Search and filters" must not false-positive them).
+  const searchInput = html.match(/<input[^>]*\bid="search"[^>]*>/)?.[0];
+  assert.ok(searchInput, 'FR-1: #search input present');
+  assert.ok(searchInput.includes('type="search"'), 'FR-1: #search keeps type="search"');
+  assert.ok(searchInput.includes('placeholder="Search"'), 'FR-1: placeholder is exactly "Search"');
+  assert.ok(searchInput.includes('aria-label="Search"'), 'FR-1: aria-label is exactly "Search"');
+  for (const old of ['Search candidate name or ID', 'Search by candidate name or ID']) {
+    assert.ok(!html.includes(old) && !js.includes(old), `FR-1: old wording gone everywhere: ${old}`);
+  }
+  // FR-3: protected look-alike untouched (thead "Candidate Name" is covered by the AC1 test above).
+  assert.ok(html.includes('Candidate name <input'), 'FR-3: create-form "Candidate name" label unchanged');
+  // FR-2: live name-or-ID matching unchanged (static-contract idiom, as above).
+  assert.ok(js.includes('state.search.trim().toLowerCase()'), 'FR-2: query trimmed + lower-cased');
+  assert.ok(js.includes('iv.candidate_name.toLowerCase().includes(q)'), 'FR-2: matches candidate name');
+  assert.ok(js.includes('iv.candidate_id.toLowerCase().includes(q)'), 'FR-2: matches candidate ID');
+  assert.ok(!js.includes('interviewer_name.toLowerCase().includes(q)'), 'FR-2: interviewer-only query must not match');
+  assert.ok(js.includes("$('#search').addEventListener('input'"), 'FR-2: live filtering on input (id contract)');
+});
+
 test('R1: session idle-expires after 30 min of inactivity (fake clock)', async () => {
   const c = await login('hr1', 'hr1234');
   clock.advance(31 * 60000);
