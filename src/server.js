@@ -11,9 +11,9 @@ const crypto = require('crypto');
 
 const { SystemClock } = require('./clock');
 const { Store } = require('./store');
-const { dateInTz, parseScheduled, formatElapsed } = require('./time');
+const { dateInTz, parseScheduled, formatElapsed, slotEndMs } = require('./time');
 const SM = require('./stateMachine');
-const { alertState } = require('./alertLogic');
+const { alertState, effectiveThresholdMinutes } = require('./alertLogic');
 const { verifyPassword, seedDemo, ensureUsers, audit, addComment } = require('./seed');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -29,6 +29,18 @@ function loadDotEnv() {
   } catch { /* optional */ }
 }
 function envInt(name, dflt) { const v = parseInt(process.env[name] || '', 10); return Number.isFinite(v) ? v : dflt; }
+function envIntOrNull(name) {
+  const raw = process.env[name];
+  if (raw == null || raw === '') return null;
+  const v = Number(raw);
+  return Number.isFinite(v) ? v : null;
+}
+function parseSlotMinutes(raw, source) {
+  if (raw == null) return 30;
+  const v = Number(raw);
+  if (!Number.isInteger(v) || v <= 0) throw new Error(`${source} must be a positive integer (minutes)`);
+  return v;
+}
 function envBool(name, dflt) { const v = process.env[name]; return v == null ? dflt : !['0', 'false', 'no', ''].includes(v.toLowerCase()); }
 
 class ApiError extends Error {
@@ -104,10 +116,18 @@ function validateImageFile(file, label, maxBytes) {
 }
 
 function createServer(options = {}) {
+  // v1.1: booked slot defaults to 30 min, server-assigned; unset
+  // ALERT_THRESHOLD_MINUTES means "one full slot" per interview.
+  const slotMinutes = parseSlotMinutes(
+    options.slotMinutes != null ? options.slotMinutes : (process.env.INTERVIEW_SLOT_MINUTES || null),
+    'INTERVIEW_SLOT_MINUTES');
+  const alertOverride = options.alertThresholdMinutes != null ? Number(options.alertThresholdMinutes)
+    : envIntOrNull('ALERT_THRESHOLD_MINUTES');
   const cfg = {
     dataDir: options.dataDir || process.env.DATA_DIR || path.join(__dirname, '..', 'data'),
     tz: options.tz || process.env.TZ || 'Asia/Kolkata',
-    alertThresholdMinutes: options.alertThresholdMinutes != null ? options.alertThresholdMinutes : envInt('ALERT_THRESHOLD_MINUTES', 15),
+    slotMinutes,
+    alertThresholdMinutes: alertOverride != null && Number.isFinite(alertOverride) ? alertOverride : null,
     redMultiplier: options.redMultiplier != null ? options.redMultiplier : envInt('ALERT_RED_MULTIPLIER', 2),
     waitingMinutes: options.waitingMinutes != null ? options.waitingMinutes : envInt('WAITING_ALERT_MINUTES', 20),
     sessionIdleMinutes: options.sessionIdleMinutes != null ? options.sessionIdleMinutes : envInt('SESSION_IDLE_MINUTES', 30),
@@ -117,10 +137,13 @@ function createServer(options = {}) {
   };
   fs.mkdirSync(cfg.dataDir, { recursive: true });
   fs.mkdirSync(path.join(cfg.dataDir, 'uploads'), { recursive: true });
-  const store = new Store(cfg.dataDir);
+  const store = new Store(cfg.dataDir, cfg.slotMinutes);
   const clock = cfg.clock;
   const now = () => clock.now();
-  if (options.seed !== false) seedDemo(store, clock, cfg.tz);
+  // Effective global threshold for responses: explicit override, else the slot.
+  const globalThresholdMinutes = () => cfg.alertThresholdMinutes != null ? cfg.alertThresholdMinutes : cfg.slotMinutes;
+  const thresholdFor = (iv) => effectiveThresholdMinutes(iv, cfg.alertThresholdMinutes);
+  if (options.seed !== false) seedDemo(store, clock, cfg.tz, cfg.slotMinutes);
   else { ensureUsers(store); store.persist(); }
 
   const sseClients = new Set();
@@ -141,7 +164,8 @@ function createServer(options = {}) {
   }
   function toDto(iv, user, { detail = false, justFired = false } = {}) {
     const t = now();
-    const alert = alertState(iv, t, cfg.alertThresholdMinutes, cfg.redMultiplier, cfg.waitingMinutes);
+    const effThreshold = thresholdFor(iv);
+    const alert = alertState(iv, t, effThreshold, cfg.redMultiplier, cfg.waitingMinutes);
     const lc = canSeeComments(user) ? latestComment(iv.id) : null;
     let elapsedSeconds = null;
     if (iv.status === SM.STATUS.ONGOING && iv.started_at != null) elapsedSeconds = Math.max(0, Math.floor((t - iv.started_at) / 1000));
@@ -151,6 +175,9 @@ function createServer(options = {}) {
       candidate_id: iv.candidate_id, candidate_name: iv.candidate_name,
       interviewer_name: iv.interviewer_name, interviewer_user_id: iv.interviewer_user_id || null,
       round: iv.round, scheduled_date: iv.scheduled_date, scheduled_start: iso(iv.scheduled_start),
+      slot_minutes: iv.slot_minutes != null ? iv.slot_minutes : cfg.slotMinutes,
+      scheduled_end: iso(iv.scheduled_end != null ? iv.scheduled_end : slotEndMs(iv.scheduled_start, iv.slot_minutes != null ? iv.slot_minutes : cfg.slotMinutes)),
+      alert_threshold_minutes: effThreshold,
       status: iv.status, outcome: iv.outcome || null,
       started_at: iso(iv.started_at), ended_at: iso(iv.ended_at), appeared_at: iso(iv.appeared_at),
       verified_by: iv.verified_by || null, verified_at: iso(iv.verified_at),
@@ -189,7 +216,7 @@ function createServer(options = {}) {
     const t = now(); const just = new Set();
     for (const iv of store.data.interviews) {
       if (iv.status === SM.STATUS.ONGOING && iv.alert_fired_at == null && iv.started_at != null) {
-        const a = alertState(iv, t, cfg.alertThresholdMinutes, cfg.redMultiplier, cfg.waitingMinutes);
+        const a = alertState(iv, t, thresholdFor(iv), cfg.redMultiplier, cfg.waitingMinutes);
         if (a.overrun) {
           iv.alert_fired_at = t; iv.updated_at = t; just.add(iv.id);
           audit(store, iv.id, actor, 'ALERT_FIRED', SM.STATUS.ONGOING, SM.STATUS.ONGOING, null, t);
@@ -294,7 +321,7 @@ function createServer(options = {}) {
     const t = now();
 
     // --- health ---
-    if (pathname === '/api/health' && method === 'GET') return sendJson(res, 200, { ok: true, status: 'ok', server_now: iso(t), tz: cfg.tz });
+    if (pathname === '/api/health' && method === 'GET') return sendJson(res, 200, { ok: true, status: 'ok', server_now: iso(t), tz: cfg.tz, slotMinutes: cfg.slotMinutes, slot_minutes: cfg.slotMinutes, alertThresholdMinutes: globalThresholdMinutes(), alert_threshold_minutes: globalThresholdMinutes() });
 
     // --- auth ---
     if (pathname === '/api/auth/login' && method === 'POST') {
@@ -312,7 +339,7 @@ function createServer(options = {}) {
       store.persist();
       const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
       res.setHeader('Set-Cookie', `sid=${sid}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${cfg.sessionIdleMinutes * 60}${secure}`);
-      return sendJson(res, 200, { user: publicUser(user), csrfToken: csrf, csrf_token: csrf, server_now: iso(t) });
+      return sendJson(res, 200, { user: publicUser(user), csrfToken: csrf, csrf_token: csrf, server_now: iso(t), tz: cfg.tz, slotMinutes: cfg.slotMinutes, slot_minutes: cfg.slotMinutes, alertThresholdMinutes: globalThresholdMinutes(), alert_threshold_minutes: globalThresholdMinutes() });
     }
     if (pathname === '/api/auth/logout' && method === 'POST') {
       const a = requireAuth(req);
@@ -323,7 +350,7 @@ function createServer(options = {}) {
     }
     if (pathname === '/api/auth/me' && method === 'GET') {
       const a = requireAuth(req);
-      return sendJson(res, 200, { user: publicUser(a.user), csrfToken: a.session.csrf, server_now: iso(t) });
+      return sendJson(res, 200, { user: publicUser(a.user), csrfToken: a.session.csrf, csrf_token: a.session.csrf, server_now: iso(t), tz: cfg.tz, slotMinutes: cfg.slotMinutes, slot_minutes: cfg.slotMinutes, alertThresholdMinutes: globalThresholdMinutes(), alert_threshold_minutes: globalThresholdMinutes() });
     }
     if (pathname === '/api/auth/csrf' && method === 'GET') {
       const a = requireAuth(req);
@@ -340,7 +367,7 @@ function createServer(options = {}) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
       const client = { res, user: a.user };
       sseClients.add(client);
-      res.write(`event: connected\ndata: ${JSON.stringify({ type: 'connected', server_now: iso(t), tz: cfg.tz })}\n\n`);
+      res.write(`event: connected\ndata: ${JSON.stringify({ type: 'connected', server_now: iso(t), tz: cfg.tz, slotMinutes: cfg.slotMinutes, slot_minutes: cfg.slotMinutes, alertThresholdMinutes: globalThresholdMinutes(), alert_threshold_minutes: globalThresholdMinutes() })}\n\n`);
       const hb = setInterval(() => { try { res.write(': heartbeat\n\n'); } catch { /* closed */ } }, 15000);
       req.on('close', () => { clearInterval(hb); sseClients.delete(client); });
       return;
@@ -358,7 +385,8 @@ function createServer(options = {}) {
       const interviews = rows.map(iv => toDto(iv, a.user, { justFired: just.has(iv.id) }));
       return sendJson(res, 200, {
         server_now: iso(now()), serverNow: iso(now()), tz: cfg.tz,
-        alertThresholdMinutes: cfg.alertThresholdMinutes, alert_threshold_minutes: cfg.alertThresholdMinutes,
+        slotMinutes: cfg.slotMinutes, slot_minutes: cfg.slotMinutes,
+        alertThresholdMinutes: globalThresholdMinutes(), alert_threshold_minutes: globalThresholdMinutes(),
         date, interviews, data: interviews, items: interviews,
       });
     }
@@ -414,7 +442,7 @@ function createServer(options = {}) {
         checkVersion(iv, body);
         if (iv.status !== SM.STATUS.PENDING) fail(409, `cannot edit an interview in status ${iv.status}`);
         const updated = buildInterviewFromBody(body, iv);
-        Object.assign(iv, { candidate_id: updated.candidate_id, candidate_name: updated.candidate_name, interviewer_name: updated.interviewer_name, interviewer_user_id: updated.interviewer_user_id, round: updated.round, scheduled_start: updated.scheduled_start, scheduled_date: updated.scheduled_date, updated_at: now() });
+        Object.assign(iv, { candidate_id: updated.candidate_id, candidate_name: updated.candidate_name, interviewer_name: updated.interviewer_name, interviewer_user_id: updated.interviewer_user_id, round: updated.round, scheduled_start: updated.scheduled_start, scheduled_date: updated.scheduled_date, slot_minutes: updated.slot_minutes, scheduled_end: updated.scheduled_end, updated_at: now() });
         iv.version += 1;
         audit(store, iv.id, a.user, 'EDITED', iv.status, iv.status, null, now());
         store.persist(); publishUpsert(iv);
@@ -583,6 +611,17 @@ function createServer(options = {}) {
     return null; // fall through to static
   }
 
+  // Single slot-assignment point (plan §7.6): server assigns the configured
+  // slot (30 by default); a client-supplied different slot is a 400.
+  function withSlot(body, existing, scheduled_start) {
+    const supplied = pick(body || {}, 'slot_minutes', 'slotMinutes', 'slot');
+    if (supplied !== undefined && Number(supplied) !== cfg.slotMinutes) {
+      fail(400, `interview slot must be ${cfg.slotMinutes} minutes`);
+    }
+    const slot_minutes = existing && existing.slot_minutes != null ? Number(existing.slot_minutes) : cfg.slotMinutes;
+    return { slot_minutes, scheduled_end: slotEndMs(scheduled_start, slot_minutes) };
+  }
+
   function buildInterviewFromBody(body, existing) {
     const candidate_id = String(pick(body, 'candidate_id', 'candidateId') || (existing && existing.candidate_id) || '').trim();
     const candidate_name = String(pick(body, 'candidate_name', 'candidateName', 'name') || (existing && existing.candidate_name) || '').trim();
@@ -599,12 +638,13 @@ function createServer(options = {}) {
     interviewer_user_id = interviewer_user_id != null ? Number(interviewer_user_id) : existing ? existing.interviewer_user_id : null;
     if (!Number.isFinite(interviewer_user_id)) interviewer_user_id = null;
     const scheduled_date = dateInTz(scheduled_start, cfg.tz);
+    const { slot_minutes, scheduled_end } = withSlot(body, existing, scheduled_start);
     const dup = store.data.interviews.some(x => x.id !== (existing && existing.id) && x.candidate_id === candidate_id && x.round === round && x.scheduled_date === scheduled_date);
     if (dup) fail(400, 'an interview for this candidate and round is already scheduled for that date');
     return {
       id: existing ? existing.id : store.nextId(),
       candidate_id, candidate_name, interviewer_name, interviewer_user_id, round,
-      scheduled_date, scheduled_start,
+      scheduled_date, scheduled_start, slot_minutes, scheduled_end,
       status: existing ? existing.status : SM.STATUS.PENDING, outcome: null,
       started_at: null, ended_at: null, appeared_at: null,
       verified_by: null, verified_at: null, id_type: null, id_last4: null,
@@ -632,7 +672,7 @@ function createServer(options = {}) {
     };
     const header = split(lines[0]).map(h => h.toLowerCase());
     const idx = (names) => header.findIndex(h => names.includes(h));
-    const ci = { candidate_id: idx(['candidate_id', 'candidateid', 'id']), candidate_name: idx(['candidate_name', 'candidatename', 'name']), interviewer: idx(['interviewer', 'interviewer_name', 'interviewername']), start_time: idx(['start_time', 'scheduled_start', 'scheduledstart', 'start']), round: idx(['round']) };
+    const ci = { candidate_id: idx(['candidate_id', 'candidateid', 'id']), candidate_name: idx(['candidate_name', 'candidatename', 'name']), interviewer: idx(['interviewer', 'interviewer_name', 'interviewername']), start_time: idx(['start_time', 'scheduled_start', 'scheduledstart', 'start']), round: idx(['round']), slot_minutes: idx(['slot_minutes', 'slotminutes', 'slot']) };
     const startRow = (ci.candidate_id >= 0 && ci.candidate_name >= 0) ? 1 : 0;
     for (let r = startRow; r < lines.length; r++) {
       const cols = split(lines[r]);
@@ -643,6 +683,9 @@ function createServer(options = {}) {
           interviewer_name: ci.interviewer >= 0 ? cols[ci.interviewer] : cols[2],
           scheduled_start: ci.start_time >= 0 ? cols[ci.start_time] : cols[3],
           round: ci.round >= 0 ? cols[ci.round] : cols[4] || 1,
+          // Optional trailing slot column: validated against the configured
+          // slot (30 by default) in buildInterviewFromBody -> row error if !=.
+          slot_minutes: ci.slot_minutes >= 0 ? cols[ci.slot_minutes] : (cols.length > 5 ? cols[5] : undefined),
         };
         const iv = buildInterviewFromBody(body, null);
         store.data.interviews.push(iv);
@@ -690,7 +733,7 @@ if (require.main === module) {
   const port = envInt('PORT', 3000);
   const app = createServer();
   app.listen(port, () => {
-    console.log(`Interview Management System listening on http://localhost:${port} (tz=${app.config.tz}, alertThresholdMinutes=${app.config.alertThresholdMinutes})`);
+    console.log(`Interview Management System listening on http://localhost:${port} (tz=${app.config.tz}, slotMinutes=${app.config.slotMinutes}, alertThresholdMinutes=${app.config.alertThresholdMinutes != null ? app.config.alertThresholdMinutes : app.config.slotMinutes})`);
   });
 }
 

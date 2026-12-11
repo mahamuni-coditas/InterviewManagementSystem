@@ -46,6 +46,26 @@ function parseScheduled(value, tz) {
   return Number.isNaN(t) ? null : t;
 }
 
+// 30-minute booked slot end (plan v1.1 §7.6): pure epoch-ms addition.
+function slotEndMs(startMs, slotMinutes = 30) {
+  const mins = Number(slotMinutes);
+  if (startMs == null || !Number.isFinite(startMs) || !Number.isFinite(mins)) return null;
+  return startMs + mins * 60000;
+}
+
+function formatTimeInTz(ms, tz) {
+  try {
+    return new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: tz }).format(new Date(ms));
+  } catch { return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
+}
+
+// "10:00–10:30" caption for a slot (no extra table column).
+function slotRangeLabel(startMs, slotMinutes = 30, tz = 'Asia/Kolkata', endMs) {
+  if (startMs == null) return '';
+  const end = endMs != null ? endMs : slotEndMs(startMs, slotMinutes);
+  return `${formatTimeInTz(startMs, tz)}–${formatTimeInTz(end, tz)}`;
+}
+
 // Pure elapsed formatter (R25): mm:ss under 60 min, h:mm:ss at/after.
 function formatElapsed(ms) {
   if (ms == null || ms < 0 || !Number.isFinite(ms)) ms = 0;
@@ -58,4 +78,4 @@ function formatElapsed(ms) {
   return `${h}:${pad(totalMin % 60)}:${pad(sec)}`;
 }
 
-module.exports = { dateInTz, partsInTz, tzOffsetMs, wallToUtc, parseScheduled, formatElapsed };
+module.exports = { dateInTz, partsInTz, tzOffsetMs, wallToUtc, parseScheduled, formatElapsed, slotEndMs, slotRangeLabel, formatTimeInTz };

@@ -1,7 +1,17 @@
 'use strict';
-// Pure alert logic (plan §7.3). Overrun is strictly greater than the
-// threshold: at exactly 15:00 nothing fires (AC4).
+// Pure alert logic (plan §7.3, v1.1 30-min slot). Overrun is strictly
+// greater than the effective threshold: at exactly 30:00 (one full slot)
+// nothing fires (AC4 revised). Effective threshold resolution:
+// explicit override -> interview slot_minutes -> 30.
 const { STATUS } = require('./stateMachine');
+
+const DEFAULT_SLOT_MINUTES = 30;
+
+function effectiveThresholdMinutes(interview, configuredOverride) {
+  if (configuredOverride != null && Number.isFinite(Number(configuredOverride))) return Number(configuredOverride);
+  if (interview && interview.slot_minutes != null && Number.isFinite(Number(interview.slot_minutes)) && Number(interview.slot_minutes) > 0) return Number(interview.slot_minutes);
+  return DEFAULT_SLOT_MINUTES;
+}
 
 function alertState(interview, nowMs, thresholdMinutes, redMultiplier = 2, waitingMinutes = 20) {
   const thresholdMs = Number(thresholdMinutes) * 60000;
@@ -17,4 +27,4 @@ function alertState(interview, nowMs, thresholdMinutes, redMultiplier = 2, waiti
   return { overrun, red, waitingTooLong };
 }
 
-module.exports = { alertState };
+module.exports = { alertState, effectiveThresholdMinutes, DEFAULT_SLOT_MINUTES };

@@ -51,8 +51,11 @@ function addComment(store, interviewId, author, text, now) {
   return c;
 }
 
-// Idempotent demo seed relative to clock.now() (spec §9 / R16).
-function seedDemo(store, clock, tz) {
+// Idempotent demo seed relative to clock.now() (spec §9 / R16, plan v1.1).
+// Every row gets the configured 30-minute slot; CAN-1003 started 35 min ago
+// so it is already past its slot (amber overrun) on first load.
+function seedDemo(store, clock, tz, slotMinutes = 30) {
+  const slot = Number.isFinite(Number(slotMinutes)) && Number(slotMinutes) > 0 ? Number(slotMinutes) : 30;
   const users = ensureUsers(store);
   const now = clock.now();
   const today = dateInTz(now, tz);
@@ -62,7 +65,7 @@ function seedDemo(store, clock, tz) {
   const rows = [
     { candidate_id: 'CAN-1001', candidate_name: 'Asha Verma', interviewer_name: 'R. Kulkarni', interviewer_user_id: int1.id, round: 1, scheduled_start: at(10, 0), status: STATUS.PENDING },
     { candidate_id: 'CAN-1002', candidate_name: 'Rahul Nair', interviewer_name: 'S. Iyer', interviewer_user_id: null, round: 1, scheduled_start: at(10, 30), status: STATUS.APPEARED, appearedMsAgo: 12 * 60000 },
-    { candidate_id: 'CAN-1003', candidate_name: 'Meera Shah', interviewer_name: 'R. Kulkarni', interviewer_user_id: int1.id, round: 1, scheduled_start: at(11, 0), status: STATUS.ONGOING, startedMsAgo: 18 * 60000 },
+    { candidate_id: 'CAN-1003', candidate_name: 'Meera Shah', interviewer_name: 'R. Kulkarni', interviewer_user_id: int1.id, round: 1, scheduled_start: at(11, 0), status: STATUS.ONGOING, startedMsAgo: 35 * 60000 },
     { candidate_id: 'CAN-1004', candidate_name: 'Vikram Rao', interviewer_name: 'P. Menon', interviewer_user_id: null, round: 1, scheduled_start: at(11, 30), status: STATUS.ONGOING, startedMsAgo: 5 * 60000 },
     { candidate_id: 'CAN-1005', candidate_name: 'Sneha Joshi', interviewer_name: 'S. Iyer', interviewer_user_id: null, round: 1, scheduled_start: at(9, 0), status: STATUS.REJECTED, startedMsAgo: 95 * 60000, endedMsAgo: 45 * 60000, comment: 'Weak on system design' },
     { candidate_id: 'CAN-1006', candidate_name: 'Imran Sheikh', interviewer_name: 'P. Menon', interviewer_user_id: null, round: 1, scheduled_start: at(9, 30), status: STATUS.NEXT_ROUND, startedMsAgo: 80 * 60000, endedMsAgo: 30 * 60000, comment: 'Strong problem solving; moving to next round' },
@@ -73,7 +76,8 @@ function seedDemo(store, clock, tz) {
     const iv = {
       id: store.nextId(), candidate_id: r.candidate_id, candidate_name: r.candidate_name,
       interviewer_name: r.interviewer_name, interviewer_user_id: r.interviewer_user_id || null,
-      round: r.round, scheduled_date: today, scheduled_start: r.scheduled_start, status: r.status,
+      round: r.round, scheduled_date: today, scheduled_start: r.scheduled_start,
+      slot_minutes: slot, scheduled_end: r.scheduled_start + slot * 60000, status: r.status,
       outcome: r.status === STATUS.REJECTED ? STATUS.REJECTED : r.status === STATUS.NEXT_ROUND ? STATUS.NEXT_ROUND : null,
       started_at: r.startedMsAgo != null ? now - r.startedMsAgo : null,
       ended_at: r.endedMsAgo != null ? now - r.endedMsAgo : null,

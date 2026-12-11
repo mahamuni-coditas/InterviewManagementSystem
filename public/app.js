@@ -10,7 +10,7 @@ const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
 
 const state = {
   me: null, csrf: null, interviews: [], selectedId: null, detail: null,
-  offset: 0, tz: 'Asia/Kolkata', thresholdMin: 15, redMultiplier: 2,
+  offset: 0, tz: 'Asia/Kolkata', slotMinutes: 30, thresholdMin: 30, redMultiplier: 2,
   statusFilter: '', search: '', interviewerFilter: '',
   es: null, pollTimer: null, tickTimer: null, refreshTimer: null,
 };
@@ -31,6 +31,25 @@ function setOffsetFrom(serverNowIso) {
   const t = Date.parse(serverNowIso);
   if (!Number.isNaN(t)) state.offset = t - Date.now();
 }
+// Server is source of truth for slot/threshold (defaults-guarded to 30).
+function applyMeta(data) {
+  if (!data) return;
+  if (data.tz) state.tz = data.tz;
+  const slot = data.slotMinutes;
+  if (slot != null && Number.isFinite(Number(slot))) { state.slotMinutes = Number(slot); const lbl = $('#slot-label'); if (lbl) lbl.textContent = `${state.slotMinutes}-minute slot`; }
+  const thr = data.alertThresholdMinutes;
+  if (thr != null && Number.isFinite(Number(thr))) state.thresholdMin = Number(thr);
+}
+// Row -> global -> 30 (plan §7.3).
+function effectiveThresholdMin(iv) {
+  if (iv && iv.alert_threshold_minutes != null) return Number(iv.alert_threshold_minutes);
+  if (iv && iv.slot_minutes != null) return Number(iv.slot_minutes);
+  return state.thresholdMin != null ? Number(state.thresholdMin) : 30;
+}
+function formatTimeHM(ms) {
+  try { return new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', timeZone: state.tz }).format(new Date(ms)); }
+  catch { return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
+}
 
 async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
@@ -41,6 +60,7 @@ async function api(path, opts = {}) {
   let data = null;
   try { data = await res.json(); } catch { data = null; }
   if (data && data.server_now) setOffsetFrom(data.server_now);
+  if (data) applyMeta(data);
   if (!res.ok) {
     const err = new Error((data && data.error) || `request failed (${res.status})`);
     err.status = res.status; throw err;
@@ -74,7 +94,7 @@ function elapsedMs(iv, atMs) {
 function badgeHtml(iv) {
   const meta = STATUS_META[iv.status] || { icon: '•', cls: '' };
   const ms = elapsedMs(iv);
-  const thresholdMs = state.thresholdMin * 60000;
+  const thresholdMs = effectiveThresholdMin(iv) * 60000;
   const overrun = iv.status === 'Ongoing' && ms != null && ms > thresholdMs;
   const red = iv.status === 'Ongoing' && ms != null && ms > thresholdMs * state.redMultiplier;
   let dur = '';
@@ -86,9 +106,10 @@ function badgeHtml(iv) {
 }
 function schedCaption(iv) {
   if (!iv.scheduled_start) return '';
-  try {
-    return new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', timeZone: state.tz }).format(new Date(iv.scheduled_start));
-  } catch { return new Date(iv.scheduled_start).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
+  const startMs = Date.parse(iv.scheduled_start);
+  if (Number.isNaN(startMs)) return '';
+  const endMs = iv.scheduled_end ? Date.parse(iv.scheduled_end) : startMs + (Number(iv.slot_minutes || state.slotMinutes || 30) * 60000);
+  return `${formatTimeHM(startMs)}–${formatTimeHM(endMs)}`;
 }
 function filtered() {
   const q = state.search.trim().toLowerCase();
@@ -121,9 +142,9 @@ function renderTable() {
   const rows = filtered();
   $('#empty-state').hidden = state.interviews.length !== 0;
   $('#today-table').style.display = state.interviews.length === 0 ? 'none' : '';
-  const thresholdMs = state.thresholdMin * 60000;
   $('#today-body').innerHTML = rows.map(iv => {
     const ms = elapsedMs(iv);
+    const thresholdMs = effectiveThresholdMin(iv) * 60000;
     const overrun = iv.status === 'Ongoing' && ms != null && ms > thresholdMs;
     const red = iv.status === 'Ongoing' && ms != null && ms > thresholdMs * state.redMultiplier;
     const latest = iv.latest_comment || iv.latestComment || '';
@@ -147,13 +168,13 @@ function renderTable() {
 function updateTimers() {
   if (document.hidden) return;
   const t = serverNow();
-  const thresholdMs = state.thresholdMin * 60000;
   for (const tr of $$('#today-body tr')) {
     const iv = state.interviews.find(x => x.id === Number(tr.dataset.id));
     if (!iv) continue;
     const cell = tr.querySelector('[data-badge]');
     if (cell) cell.innerHTML = badgeHtml(iv);
     const ms = elapsedMs(iv, t);
+    const thresholdMs = effectiveThresholdMin(iv) * 60000;
     const overrun = iv.status === 'Ongoing' && ms != null && ms > thresholdMs;
     const red = iv.status === 'Ongoing' && ms != null && ms > thresholdMs * state.redMultiplier;
     tr.classList.toggle('overrun-row', overrun && !red);
@@ -194,8 +215,7 @@ async function refresh(fromTickOrVisibility) {
   if (!state.me) return;
   try {
     const data = await api('/api/interviews?date=today');
-    if (data.tz) state.tz = data.tz;
-    if (data.alertThresholdMinutes != null) state.thresholdMin = data.alertThresholdMinutes;
+    applyMeta(data);
     state.interviews = data.interviews || [];
     // populate selects without clobbering selection
     const statuses = Array.from(new Set(state.interviews.map(i => i.status)));
@@ -251,6 +271,8 @@ function startLive() {
     es.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
+        applyMeta(msg);
+        if (msg.server_now) setOffsetFrom(msg.server_now);
         if (msg.type === 'interview.alert_fired') {
           const baseIv = state.interviews.find(i => i.id === (msg.id || msg.interview_id));
           if (baseIv) toastFor(Object.assign({}, baseIv, { alert_fired_at: msg.alert_fired_at || baseIv.alert_fired_at }));
@@ -285,7 +307,7 @@ function renderDetail(iv) {
   const isOwnInt = me.role === 'INTERVIEWER' && (iv.interviewer_user_id === me.id || iv.interviewer_name === me.display_name);
   const canRun = isHR || isOwnInt;
   const ms = elapsedMs(iv);
-  const overrun = iv.status === 'Ongoing' && ms != null && ms > state.thresholdMin * 60000;
+  const overrun = iv.status === 'Ongoing' && ms != null && ms > effectiveThresholdMin(iv) * 60000;
   let h = `<button type="button" id="detail-close">Close ✕</button>
     <h2>${esc(iv.candidate_name)} <small>(${esc(iv.candidate_id)})</small></h2>
     <p>Interviewer: ${esc(iv.interviewer_name)} · Round ${esc(iv.round)} · Scheduled ${esc(iv.scheduled_start || '')} ${esc(schedCaption(iv))} (${esc(state.tz)})</p>
@@ -453,6 +475,27 @@ $('#search').addEventListener('input', e => { state.search = e.target.value; ren
 $('#status-filter').addEventListener('change', e => { state.statusFilter = e.target.value; renderTiles(); renderTable(); });
 $('#interviewer-filter').addEventListener('change', e => { state.interviewerFilter = e.target.value; renderTable(); });
 $('#create-toggle').addEventListener('click', () => { const f = $('#create-form'); f.hidden = !f.hidden; });
+function updateSlotPreview() {
+  const input = $('#create-form input[name="scheduled_start"]');
+  const out = $('#slot-preview');
+  if (!input || !out) return;
+  const lbl = $('#slot-label'); if (lbl) lbl.textContent = `${state.slotMinutes || 30}-minute slot`;
+  if (!input.value) { out.textContent = ''; return; }
+  const m = String(input.value).match(/T(\d{2}):(\d{2})/);
+  const slot = state.slotMinutes || 30;
+  if (m) {
+    const startMin = (+m[1]) * 60 + (+m[2]);
+    const endMin = (startMin + slot) % (24 * 60);
+    const pad = n => String(n).padStart(2, '0');
+    out.textContent = `(${m[1]}:${m[2]}–${pad(Math.floor(endMin / 60))}:${pad(endMin % 60)})`;
+    return;
+  }
+  const startMs = Date.parse(input.value);
+  if (Number.isNaN(startMs)) { out.textContent = ''; return; }
+  out.textContent = `(${formatTimeHM(startMs)}–${formatTimeHM(startMs + slot * 60000)})`;
+}
+const schedInput = $('#create-form input[name="scheduled_start"]');
+if (schedInput) schedInput.addEventListener('input', updateSlotPreview);
 $('#csv-toggle').addEventListener('click', () => { const f = $('#csv-form'); f.hidden = !f.hidden; });
 $('#create-form').addEventListener('submit', async (e) => {
   e.preventDefault(); const fd = new FormData(e.target);

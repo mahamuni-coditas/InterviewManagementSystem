@@ -19,7 +19,7 @@ const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a
 const JPG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(120, 9)]);
 
 before(async () => {
-  server = createServer({ dataDir, clock, tz: 'Asia/Kolkata', alertThresholdMinutes: 15 });
+  server = createServer({ dataDir, clock, tz: 'Asia/Kolkata' }); // default 30-min slot/threshold (unset)
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${server.address().port}`;
   hrCookie = await login('hr1', 'hr1234');
@@ -98,6 +98,60 @@ test('AC8/R4: only today (IST) listed; yesterday/tomorrow excluded', async () =>
   assert.deepEqual(starts, [...starts].sort((a, b) => a - b), 'sorted by scheduled_start asc (R9)');
   // Security cannot create (R2)
   assert.equal((await req('POST', '/api/interviews', { cookie: secCookie, json: { candidate_id: 'CAN-X', candidate_name: 'X', interviewer_name: 'Y', scheduled_start: '2026-06-15T05:00:00.000Z' } })).status, 403);
+});
+
+test('30-min slot: DTO fields, create defaults to 30, non-30 slot -> 400, PATCH recomputes end', async () => {
+  const list = await listToday();
+  assert.equal(list.slotMinutes, 30);
+  assert.equal(list.alertThresholdMinutes, 30);
+  const seeded = byCandidate(list.interviews, 'CAN-1001');
+  assert.equal(seeded.slot_minutes, 30);
+  assert.equal(Date.parse(seeded.scheduled_end) - Date.parse(seeded.scheduled_start), 30 * 60000);
+  assert.equal(seeded.alert_threshold_minutes, 30);
+
+  const bad = await req('POST', '/api/interviews', { cookie: hrCookie, json: { candidate_id: 'CAN-SLOT1', candidate_name: 'Slot Test', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T10:00:00.000Z', round: 1, slot_minutes: 45 } });
+  assert.equal(bad.status, 400);
+  assert.deepEqual(bad.body, { error: 'interview slot must be 30 minutes' });
+
+  const ok = await req('POST', '/api/interviews', { cookie: hrCookie, json: { candidate_id: 'CAN-SLOT1', candidate_name: 'Slot Test', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T10:00:00.000Z', round: 1 } });
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  assert.equal(ok.body.slot_minutes, 30);
+  assert.equal(Date.parse(ok.body.scheduled_end) - Date.parse(ok.body.scheduled_start), 30 * 60000);
+  assert.equal(ok.body.alert_threshold_minutes, 30);
+
+  const badPatch = await req('PATCH', `/api/interviews/${ok.body.id}`, { cookie: hrCookie, json: { slot_minutes: 45 } });
+  assert.equal(badPatch.status, 400);
+  const patched = await req('PATCH', `/api/interviews/${ok.body.id}`, { cookie: hrCookie, json: { scheduled_start: '2026-06-15T11:00:00.000Z' } });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+  assert.equal(patched.body.scheduled_start, '2026-06-15T11:00:00.000Z');
+  assert.equal(patched.body.scheduled_end, '2026-06-15T11:30:00.000Z');
+  assert.equal(patched.body.slot_minutes, 30);
+});
+
+test('30-min slot is config-driven: INTERVIEW_SLOT_MINUTES=45 server slots new rows at 45', async () => {
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'ims-slot45-'));
+  const clock2 = new FakeClock(T0);
+  const srv2 = createServer({ dataDir: dir2, clock: clock2, tz: 'Asia/Kolkata', slotMinutes: 45 });
+  await new Promise(r => srv2.listen(0, '127.0.0.1', r));
+  const base2 = `http://127.0.0.1:${srv2.address().port}`;
+  try {
+    const loginRes = await fetch(`${base2}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'hr1', password: 'hr1234' }) });
+    assert.equal(loginRes.status, 200);
+    const cookie2 = loginRes.headers.getSetCookie()[0].split(';')[0];
+    const cr = await fetch(`${base2}/api/interviews`, { method: 'POST', headers: { 'content-type': 'application/json', cookie: cookie2 }, body: JSON.stringify({ candidate_id: 'CAN-45', candidate_name: 'Forty Five', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T10:00:00.000Z', round: 1 }) });
+    const created2 = await cr.json();
+    assert.equal(cr.status, 201, JSON.stringify(created2));
+    assert.equal(created2.slot_minutes, 45);
+    assert.equal(Date.parse(created2.scheduled_end) - Date.parse(created2.scheduled_start), 45 * 60000);
+    assert.equal(created2.alert_threshold_minutes, 45);
+    const bad2 = await fetch(`${base2}/api/interviews`, { method: 'POST', headers: { 'content-type': 'application/json', cookie: cookie2 }, body: JSON.stringify({ candidate_id: 'CAN-45B', candidate_name: 'Bad Slot', interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T10:00:00.000Z', round: 1, slot_minutes: 30 }) });
+    assert.equal(bad2.status, 400);
+    assert.deepEqual(await bad2.json(), { error: 'interview slot must be 45 minutes' });
+  } finally {
+    srv2.closeAllConnections && srv2.closeAllConnections();
+    await new Promise(r => srv2.close(r));
+    fs.rmSync(dir2, { recursive: true, force: true });
+  }
 });
 
 test('Interviewer sees only own interviews; Security payloads carry no comments (AC7)', async () => {
@@ -214,7 +268,7 @@ test('Version conflict: second writer with stale version gets 409', async () => 
 });
 
 test('AC4/R28-R31: overrun claimed once, ack audited, highlight clears on completion', async () => {
-  // CAN-1003 started 18 min before T0 (+3 min advanced) => already overrun.
+  // CAN-1003 started 35 min before T0 (+3 min advanced) => past its 30-min slot.
   const list = await listToday(hrCookie);
   const meera = byCandidate(list.interviews, 'CAN-1003');
   assert.equal(meera.is_overrun, true);
@@ -254,6 +308,17 @@ test('R18 CSV import: valid rows created, per-row errors reported', async () => 
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(r.body.created, 1);
   assert.equal(r.body.errors.length, 2);
+});
+
+test('30-min slot CSV: bad-slot row is a row error, good rows still import at 30', async () => {
+  const csv = 'candidate_id,candidate_name,interviewer,start_time,round,slot_minutes\nCAN-3002,Slot Good,S. Iyer,2026-06-15T14:00:00.000Z,1,30\nCAN-3003,Slot Bad,S. Iyer,2026-06-15T15:00:00.000Z,1,45';
+  const r = await req('POST', '/api/interviews/import', { cookie: hrCookie, json: { csv } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.created, 1);
+  assert.equal(r.body.errors.length, 1);
+  assert.match(r.body.errors[0], /interview slot must be 30 minutes/);
+  assert.equal(r.body.interviews[0].slot_minutes, 30);
+  assert.equal(Date.parse(r.body.interviews[0].scheduled_end) - Date.parse(r.body.interviews[0].scheduled_start), 30 * 60000);
 });
 
 test('AC9/R10: SSE delivers live update to a second client within 5s', async () => {
