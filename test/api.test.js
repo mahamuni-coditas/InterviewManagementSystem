@@ -874,3 +874,234 @@ test('Sorting (all columns): five sort buttons with frozen words, raw-field comp
   // Audit-table (detail panel) markup untouched / out of scope.
   assert.ok(js.includes('<th>When</th><th>Action</th><th>From</th><th>To</th><th>By</th><th>Reason</th>'), 'audit table headers unchanged');
 });
+
+// ---- Sorting behaviour (logic-level): public/app.js is a browser script with
+// no module exports, so sortRows/filtered/syncSortHeader and the toggle wiring
+// are extracted verbatim from the served file and executed against a stub
+// `state`/DOM. This exercises the real comparator instead of reimplementing
+// it here or only asserting substrings exist (static test above).
+const SORT_APP_JS = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+function sortSlice(from, to) {
+  const a = SORT_APP_JS.indexOf(from);
+  const b = a >= 0 ? SORT_APP_JS.indexOf(to, a + from.length) : -1;
+  assert.ok(a >= 0 && b > a, `sorting harness markers found: ${from} ... ${to}`);
+  return SORT_APP_JS.slice(a, b);
+}
+function loadSortRows(state) {
+  const code = sortSlice('const SORT_ACCESSORS', 'function syncSortHeader(');
+  assert.ok(code.includes('function sortRows('), 'real sortRows extracted from public/app.js');
+  return new Function('state', code + '\nreturn sortRows;')(state);
+}
+function sortRow(over = {}) {
+  return Object.assign({
+    id: 1, candidate_id: 'CAN-1', candidate_name: 'Pat', interviewer_name: 'I. One',
+    status: 'Interview Pending', latest_comment: '', scheduled_start: '2026-06-15T09:00:00.000Z',
+  }, over);
+}
+const sortIds = rows => rows.map(r => r.id);
+
+test('Sorting behaviour: all five columns asc/desc on raw DTO fields (numeric ID, case-insensitive names, status label, comments)', () => {
+  // ID: numeric-aware collation (CAN-2 < CAN-10 < CAN-100), scheduled order deliberately reversed.
+  let state = { sortKey: 'candidate_id', sortDir: 'asc' };
+  let sortRows = loadSortRows(state);
+  let rows = [
+    sortRow({ id: 1, candidate_id: 'CAN-10', scheduled_start: '2026-06-15T07:00:00.000Z' }),
+    sortRow({ id: 2, candidate_id: 'CAN-2', scheduled_start: '2026-06-15T12:00:00.000Z' }),
+    sortRow({ id: 3, candidate_id: 'CAN-100', scheduled_start: '2026-06-15T09:00:00.000Z' }),
+  ];
+  assert.deepEqual(sortIds(sortRows(rows)), [2, 1, 3], 'ID asc is numeric-aware, not lexicographic or scheduled order');
+  state.sortDir = 'desc';
+  assert.deepEqual(sortIds(sortRows(rows)), [3, 1, 2], 'ID desc reverses');
+
+  // Candidate Name: case-insensitive on the name only (scheduled order reversed vs name order).
+  state = { sortKey: 'candidate_name', sortDir: 'asc' };
+  sortRows = loadSortRows(state);
+  rows = [
+    sortRow({ id: 1, candidate_name: 'Bob', scheduled_start: '2026-06-15T07:00:00.000Z' }),
+    sortRow({ id: 2, candidate_name: 'alice', scheduled_start: '2026-06-15T12:00:00.000Z' }),
+    sortRow({ id: 3, candidate_name: 'Carol', scheduled_start: '2026-06-15T09:00:00.000Z' }),
+  ];
+  assert.deepEqual(sortIds(sortRows(rows)), [2, 1, 3], 'candidate_name asc case-insensitive: alice < Bob < Carol');
+  state.sortDir = 'desc';
+  assert.deepEqual(sortIds(sortRows(rows)), [3, 1, 2], 'candidate_name desc reverses');
+
+  // Interviewer Name: case-insensitive asc/desc.
+  state = { sortKey: 'interviewer_name', sortDir: 'asc' };
+  sortRows = loadSortRows(state);
+  rows = [
+    sortRow({ id: 1, interviewer_name: 'S. Iyer' }),
+    sortRow({ id: 2, interviewer_name: 'a. Patel' }),
+    sortRow({ id: 3, interviewer_name: 'R. Kulkarni' }),
+  ];
+  assert.deepEqual(sortIds(sortRows(rows)), [2, 3, 1], 'interviewer_name asc case-insensitive: a. Patel < R. Kulkarni < S. Iyer');
+  state.sortDir = 'desc';
+  assert.deepEqual(sortIds(sortRows(rows)), [1, 3, 2], 'interviewer_name desc reverses');
+
+  // Status: raw status label alphabetically (not badge text with duration/Overrun suffixes).
+  state = { sortKey: 'status', sortDir: 'asc' };
+  sortRows = loadSortRows(state);
+  rows = [
+    sortRow({ id: 1, status: 'Rejected' }),
+    sortRow({ id: 2, status: 'Interview Pending' }),
+    sortRow({ id: 3, status: 'Ongoing' }),
+    sortRow({ id: 4, status: 'Appeared for Interview' }),
+  ];
+  assert.deepEqual(sortIds(sortRows(rows)), [4, 2, 3, 1], 'status asc alphabetical by raw status');
+  state.sortDir = 'desc';
+  assert.deepEqual(sortIds(sortRows(rows)), [1, 3, 2, 4], 'status desc reverses');
+
+  // Comments: non-empty values sort by comment text.
+  state = { sortKey: 'comments', sortDir: 'asc' };
+  sortRows = loadSortRows(state);
+  rows = [sortRow({ id: 1, latest_comment: 'beta note' }), sortRow({ id: 2, latest_comment: 'Alpha note' })];
+  assert.deepEqual(sortIds(sortRows(rows)), [2, 1], 'comments asc: Alpha < beta');
+  state.sortDir = 'desc';
+  assert.deepEqual(sortIds(sortRows(rows)), [1, 2], 'comments desc reverses');
+});
+
+test('Sorting edge cases: empty comments last in BOTH directions, latestComment fallback, full untruncated comment key, all-empty (Security) degrades to tie-break order', () => {
+  const state = { sortKey: 'comments', sortDir: 'asc' };
+  const sortRows = loadSortRows(state);
+  // Empties ('' and null) stay last in both directions; among themselves scheduled_start asc.
+  const rows = [
+    sortRow({ id: 1, latest_comment: 'beta', scheduled_start: '2026-06-15T10:00:00.000Z' }),
+    sortRow({ id: 2, latest_comment: 'alpha', scheduled_start: '2026-06-15T09:00:00.000Z' }),
+    sortRow({ id: 3, latest_comment: '', scheduled_start: '2026-06-15T08:00:00.000Z' }),
+    sortRow({ id: 4, latest_comment: null, scheduled_start: '2026-06-15T07:00:00.000Z' }),
+  ];
+  assert.deepEqual(sortIds(sortRows(rows)), [2, 1, 4, 3], 'asc: alpha, beta, then empties last by scheduled_start asc');
+  state.sortDir = 'desc';
+  assert.deepEqual(sortIds(sortRows(rows)), [1, 2, 4, 3], 'desc: beta, alpha, empties STILL last (not a pure reversal)');
+
+  // latestComment (camelCase fallback) is honoured when latest_comment is null.
+  state.sortDir = 'asc';
+  const fallback = [
+    sortRow({ id: 1, latest_comment: null, latestComment: 'aardvark' }),
+    sortRow({ id: 2, latest_comment: 'zebra' }),
+  ];
+  assert.deepEqual(sortIds(sortRows(fallback)), [1, 2], 'comments key falls back to latestComment (aardvark sorts first, not treated as empty)');
+
+  // Sort key is the FULL comment text, not the 80-char display truncation: both share
+  // the first 85 chars (identical truncated display) and differ only after char 80.
+  // The 'b' row is scheduled earlier, so a truncated-key tie would wrongly put it first.
+  const base = 'x'.repeat(85);
+  const longRows = [
+    sortRow({ id: 1, latest_comment: base + 'b', scheduled_start: '2026-06-15T07:00:00.000Z' }),
+    sortRow({ id: 2, latest_comment: base + 'a', scheduled_start: '2026-06-15T12:00:00.000Z' }),
+  ];
+  assert.deepEqual(sortIds(sortRows(longRows)), [2, 1], 'comments sort by full text beyond the 80-char display truncation');
+
+  // Security view: every latest_comment is null server-side, so Comments sorting must
+  // degrade gracefully to the tie-break order (scheduled_start asc, then id asc) either way.
+  const allEmpty = [
+    sortRow({ id: 1, latest_comment: null, scheduled_start: '2026-06-15T12:00:00.000Z' }),
+    sortRow({ id: 3, latest_comment: null, scheduled_start: '2026-06-15T09:00:00.000Z' }),
+    sortRow({ id: 2, latest_comment: null, scheduled_start: '2026-06-15T09:00:00.000Z' }),
+  ];
+  assert.deepEqual(sortIds(sortRows(allEmpty)), [2, 3, 1], 'all-empty comments asc = tie-break order, no crash');
+  state.sortDir = 'desc';
+  assert.deepEqual(sortIds(sortRows(allEmpty)), [2, 3, 1], 'all-empty comments desc = same tie-break order (Security-safe, no leak)');
+});
+
+test('Sorting tie-break: equal primary values order by scheduled_start asc then id asc, never reversed in descending', () => {
+  const state = { sortKey: 'interviewer_name', sortDir: 'asc' };
+  const sortRows = loadSortRows(state);
+  const rows = [
+    sortRow({ id: 3, interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T12:00:00.000Z' }),
+    sortRow({ id: 2, interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T09:00:00.000Z' }),
+    sortRow({ id: 1, interviewer_name: 'S. Iyer', scheduled_start: '2026-06-15T09:00:00.000Z' }),
+    sortRow({ id: 4, interviewer_name: 'A. Patel', scheduled_start: '2026-06-15T08:00:00.000Z' }),
+  ];
+  assert.deepEqual(sortIds(sortRows(rows)), [4, 1, 2, 3], 'asc: A. Patel first; S. Iyer ties by scheduled_start asc, then id asc (1 before 2 at same start)');
+  state.sortDir = 'desc';
+  assert.deepEqual(sortIds(sortRows(rows)), [1, 2, 3, 4], 'desc: S. Iyer group first but tie-break stays ascending (1,2,3), not reversed');
+});
+
+test('Sorting invariants: no/unknown key preserves server order, empty+singleton safe, input never mutated, 1s timer never re-sorts', () => {
+  const state = { sortKey: null, sortDir: 'asc' };
+  const sortRows = loadSortRows(state);
+  const rows = [sortRow({ id: 5 }), sortRow({ id: 6 })];
+  assert.deepEqual(sortIds(sortRows(rows)), [5, 6], 'no active key: rows untouched (server scheduled_start order)');
+  state.sortKey = 'bogus';
+  assert.deepEqual(sortIds(sortRows(rows)), [5, 6], 'unknown sort key: rows untouched instead of throwing');
+  state.sortKey = 'candidate_name';
+  assert.deepEqual(sortRows([]), [], 'empty list sorts without crashing');
+  assert.deepEqual(sortIds(sortRows([sortRow({ id: 9 })])), [9], 'singleton list sorts without crashing');
+
+  const unsorted = [sortRow({ id: 1, candidate_name: 'Bob' }), sortRow({ id: 2, candidate_name: 'alice' })];
+  assert.deepEqual(sortIds(sortRows(unsorted)), [2, 1], 'sorted copy is reordered');
+  assert.deepEqual(sortIds(unsorted), [1, 2], 'input array order unchanged: sortRows copies, never mutates (server default order survives)');
+
+  // Live-behaviour freeze: the shared 1s tick must never re-sort or re-render rows.
+  const timers = sortSlice('function updateTimers(', 'function startTick(');
+  assert.ok(!timers.includes('sortRows') && !timers.includes('renderTable('), 'updateTimers() never calls sortRows/renderTable (rows cannot jump every second)');
+});
+
+test('Sorting composes with filters: sort applies to the filtered subset only (sortRows(filtered()) semantics)', () => {
+  const state = {
+    search: '', statusFilter: 'Ongoing', interviewerFilter: '', sortKey: 'candidate_name', sortDir: 'asc',
+    interviews: [
+      sortRow({ id: 1, candidate_name: 'Bob', status: 'Ongoing' }),
+      sortRow({ id: 2, candidate_name: 'alice', status: 'Interview Pending' }),
+      sortRow({ id: 3, candidate_name: 'Carol', status: 'Ongoing' }),
+    ],
+  };
+  const filteredCode = sortSlice('function filtered()', 'const SORT_ACCESSORS');
+  const filtered = new Function('state', filteredCode + '\nreturn filtered;')(state);
+  const sortRows = loadSortRows(state);
+  assert.deepEqual(sortIds(sortRows(filtered())), [1, 3], 'status filter Ongoing + name asc: sorted subset only, alice excluded');
+  state.statusFilter = '';
+  state.search = 'carol';
+  assert.deepEqual(sortIds(sortRows(filtered())), [3], 'search filter + sort: single match survives sorting');
+  assert.deepEqual(sortIds(state.interviews), [1, 2, 3], 'filter+sort path never mutates state.interviews order');
+});
+
+test('Sorting toggle + aria-sort (behavioural): same header flips asc/desc (no third-click clear), new header restarts asc, aria-sort only on the active column', () => {
+  const ths = {};
+  const btns = [];
+  for (const key of ['candidate_id', 'candidate_name', 'interviewer_name', 'status', 'comments']) {
+    const th = {
+      attrs: {},
+      setAttribute(k, v) { this.attrs[k] = v; },
+      removeAttribute(k) { delete this.attrs[k]; },
+    };
+    ths[key] = th;
+    btns.push({ dataset: { sort: key }, _th: th, closest() { return this._th; }, addEventListener(ev, fn) { this._click = fn; } });
+  }
+  const state = { sortKey: null, sortDir: 'asc' };
+  const fake$$ = () => btns;
+  const syncCode = sortSlice('function syncSortHeader(', 'function renderTiles(');
+  const syncSortHeader = new Function('state', '$$', syncCode + '\nreturn syncSortHeader;')(state, fake$$);
+  let renders = 0;
+  const toggleCode = sortSlice("$$('.sort-btn')", "$('#status-filter')");
+  assert.ok(toggleCode.includes("state.sortKey === btn.dataset.sort"), 'real toggle wiring extracted from public/app.js');
+  new Function('state', '$$', 'syncSortHeader', 'renderTable', toggleCode)(state, fake$$, syncSortHeader, () => { renders++; });
+  for (const b of btns) assert.equal(typeof b._click, 'function', `click handler bound once for ${b.dataset.sort}`);
+
+  const ariaOf = key => ths[key].attrs['aria-sort'] || null;
+  const click = key => btns.find(b => b.dataset.sort === key)._click();
+  syncSortHeader();
+  assert.deepEqual(Object.keys(ths).filter(k => ariaOf(k)), [], 'initially no column carries aria-sort (server order, no indicator)');
+
+  click('status');
+  assert.equal(state.sortKey, 'status');
+  assert.equal(state.sortDir, 'asc', 'first click on a header starts ascending');
+  assert.equal(ariaOf('status'), 'ascending');
+  assert.deepEqual(Object.keys(ths).filter(k => ariaOf(k)), ['status'], 'aria-sort on the active column only');
+
+  click('status');
+  assert.equal(state.sortDir, 'desc', 'second click on the same header flips to descending');
+  assert.equal(ariaOf('status'), 'descending');
+
+  click('status');
+  assert.equal(state.sortKey, 'status', 'third click does NOT clear the sort (no unsorted state)');
+  assert.equal(state.sortDir, 'asc', 'third click flips back to ascending');
+  assert.equal(ariaOf('status'), 'ascending');
+
+  click('candidate_name');
+  assert.equal(state.sortKey, 'candidate_name');
+  assert.equal(state.sortDir, 'asc', 'clicking a different header restarts ascending');
+  assert.equal(ariaOf('candidate_name'), 'ascending');
+  assert.equal(ariaOf('status'), null, 'previously active column loses aria-sort');
+  assert.equal(renders, 4, 'every toggle re-renders via renderTable()');
+});
