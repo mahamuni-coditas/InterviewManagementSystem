@@ -12,6 +12,7 @@ const state = {
   me: null, csrf: null, interviews: [], selectedId: null, detail: null,
   offset: 0, tz: 'Asia/Kolkata', slotMinutes: 30, thresholdMin: 30, redMultiplier: 2,
   statusFilter: '', search: '', interviewerFilter: '',
+  sortKey: null, sortDir: 'asc',
   es: null, pollTimer: null, tickTimer: null, refreshTimer: null,
 };
 
@@ -69,6 +70,7 @@ async function api(path, opts = {}) {
 }
 function showLogin(msg) {
   state.me = null;
+  state.sortKey = null; state.sortDir = 'asc'; syncSortHeader();
   $('#login-view').hidden = false; $('#app-view').hidden = true;
   if (msg) $('#login-error').textContent = msg;
   stopLive();
@@ -121,6 +123,49 @@ function filtered() {
   });
 }
 
+const SORT_ACCESSORS = {
+  candidate_id: iv => iv.candidate_id,
+  candidate_name: iv => iv.candidate_name,
+  interviewer_name: iv => iv.interviewer_name,
+  status: iv => iv.status,
+  comments: iv => iv.latest_comment || iv.latestComment || '',
+};
+const collatorBase = new Intl.Collator(undefined, { sensitivity: 'base' });
+const collatorNumeric = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+function sortRows(rows) {
+  if (!state.sortKey || !SORT_ACCESSORS[state.sortKey]) return rows;
+  const accessor = SORT_ACCESSORS[state.sortKey];
+  const collator = state.sortKey === 'candidate_id' ? collatorNumeric : collatorBase;
+  const dir = state.sortDir === 'desc' ? -1 : 1;
+  const tieBreak = (a, b) => {
+    const ta = Date.parse(a.scheduled_start);
+    const tb = Date.parse(b.scheduled_start);
+    const aNaN = Number.isNaN(ta); const bNaN = Number.isNaN(tb);
+    if (!aNaN && !bNaN && ta !== tb) return ta - tb;
+    if (aNaN && !bNaN) return 1;
+    if (!aNaN && bNaN) return -1;
+    return (Number(a.id) || 0) - (Number(b.id) || 0);
+  };
+  return [...rows].sort((a, b) => {
+    const av = accessor(a); const bv = accessor(b);
+    const aEmpty = av == null || String(av) === '';
+    const bEmpty = bv == null || String(bv) === '';
+    if (aEmpty && bEmpty) return tieBreak(a, b);
+    if (aEmpty) return 1;
+    if (bEmpty) return -1;
+    const cmp = collator.compare(String(av), String(bv));
+    if (cmp !== 0) return cmp * dir;
+    return tieBreak(a, b);
+  });
+}
+function syncSortHeader() {
+  $$('#today-table .sort-btn').forEach(btn => {
+    const th = btn.closest('th'); if (!th) return;
+    if (state.sortKey && btn.dataset.sort === state.sortKey) th.setAttribute('aria-sort', state.sortDir === 'desc' ? 'descending' : 'ascending');
+    else th.removeAttribute('aria-sort');
+  });
+}
+
 function renderTiles() {
   const order = ['Interview Pending', 'Appeared for Interview', 'Ongoing', 'Rejected', 'Move to Next Round', 'No Show', 'Cancelled'];
   const counts = {};
@@ -139,7 +184,7 @@ function renderTiles() {
 }
 
 function renderTable() {
-  const rows = filtered();
+  const rows = sortRows(filtered());
   $('#empty-state').hidden = state.interviews.length !== 0;
   $('#today-table').style.display = state.interviews.length === 0 ? 'none' : '';
   $('#today-body').innerHTML = rows.map(iv => {
@@ -472,6 +517,11 @@ $('#login-form').addEventListener('submit', async (e) => {
 });
 $('#logout-btn').addEventListener('click', async () => { try { await api('/api/auth/logout', { method: 'POST', json: {} }); } catch {} showLogin(); });
 $('#search').addEventListener('input', e => { state.search = e.target.value; renderTable(); });
+$$('.sort-btn').forEach(btn => btn.addEventListener('click', () => {
+  if (state.sortKey === btn.dataset.sort) state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
+  else { state.sortKey = btn.dataset.sort; state.sortDir = 'asc'; }
+  syncSortHeader(); renderTable();
+}));
 $('#status-filter').addEventListener('change', e => { state.statusFilter = e.target.value; renderTiles(); renderTable(); });
 $('#interviewer-filter').addEventListener('change', e => { state.interviewerFilter = e.target.value; renderTable(); });
 $('#create-toggle').addEventListener('click', () => { const f = $('#create-form'); f.hidden = !f.hidden; });
