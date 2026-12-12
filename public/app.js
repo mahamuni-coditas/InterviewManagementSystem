@@ -125,6 +125,7 @@ function filtered() {
 
 const SORT_ACCESSORS = {
   candidate_id: iv => iv.candidate_id,
+  scheduled_date: iv => iv.scheduled_date,
   candidate_name: iv => iv.candidate_name,
   interviewer_name: iv => iv.interviewer_name,
   status: iv => iv.status,
@@ -196,6 +197,7 @@ function renderTable() {
     const truncated = latest.length > 80 ? latest.slice(0, 80) + '…' : latest;
     return `<tr tabindex="0" data-id="${iv.id}" class="${red ? 'red-row' : overrun ? 'overrun-row' : ''}" aria-label="${esc(iv.candidate_name)}">
       <td>${esc(iv.candidate_id)}</td>
+      <td class="sched-date">${esc(iv.scheduled_date)}</td>
       <td>${esc(iv.candidate_name)}<span class="sched-caption">${esc(schedCaption(iv))}${iv.round ? ' · Round ' + esc(iv.round) : ''}</span></td>
       <td>${esc(iv.interviewer_name)}</td>
       <td data-badge>${badgeHtml(iv)}</td>
