@@ -31,6 +31,7 @@ th { background:#eef2f7; }
 #today-table th[aria-sort="descending"]::after { content:" ▼"; color:var(--muted); }
 tbody tr { cursor:pointer; }
 tbody tr:hover, tbody tr:focus-visible { background:#f0f5fb; }
+.sched-date { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .sched-caption { display:block; color:var(--muted); font-size:.8rem; }
 .flagged-marker { color:var(--red); font-weight:700; }
 .badge { display:inline-flex; gap:.35rem; align-items:center; padding:.2rem .55rem; border-radius:999px; border:1px solid var(--line); background:#eef2f7; font-weight:600; white-space:nowrap; }
